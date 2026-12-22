@@ -9,6 +9,8 @@ from fastapi import FastAPI
 from app.api.routes.auth import router as auth_router
 from app.api.routes.eval import router as eval_router
 from app.api.routes.health import router as health_router
+from app.api.routes.orders import router as orders_router
+from app.api.routes.payments import router as payments_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
@@ -43,7 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.1.0",
         description=(
             "Tomato Live backend (India AI Open 2026 Round 2). "
-            "Stage 2 active: Auth, RBAC, and gated evaluation actor hook."
+            "Stage 3 active: Auth, Eval Actors, Orders State Machine, and Signed Payment Webhook."
         ),
         debug=resolved_settings.app_debug,
         docs_url="/docs",
@@ -57,6 +59,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(eval_router)
+    app.include_router(orders_router)
+    app.include_router(payments_router)
 
     return app
 

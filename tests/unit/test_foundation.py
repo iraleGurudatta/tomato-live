@@ -56,8 +56,12 @@ async def test_docs_endpoint_is_accessible(async_client: AsyncClient) -> None:
     paths = openapi.json()["paths"]
     assert "/health" in paths
     assert "/ready" in paths
-    # Verify business endpoints are not stubbed prematurely
-    assert "/api/orders" not in paths
+    assert "/api/orders" in paths
+    assert "/api/orders/{order_id}" in paths
+    assert "/api/orders/{order_id}/status" in paths
+    assert "/api/payments/webhook" in paths
+    # Verify future stages are not stubbed prematurely
+    assert "/api/support/ask" not in paths
 
 
 async def test_ready_endpoint_reports_ready_when_dependencies_ok(

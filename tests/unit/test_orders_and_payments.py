@@ -1,0 +1,199 @@
+"""Unit tests for Stage 3 order schemas, hashing, webhook signatures, and dispatch stub."""
+
+import hashlib
+import hmac
+import time
+import uuid
+from decimal import Decimal
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings
+from app.core.errors import AppError
+from app.infrastructure.celery.celery_app import celery_app
+from app.infrastructure.celery.tasks import enqueue_order_dispatch
+from app.schemas.order import CreateOrderRequest
+from app.services.order_service import _normalize_idempotency_key, compute_request_hash
+from app.services.payment_service import parse_signature_header, verify_webhook_signature
+
+
+def _sign(body: bytes, secret: str, ts: int) -> str:
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        f"{ts}.".encode() + body,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"t={ts},v1={digest}"
+
+
+def test_create_order_request_computes_total_from_priced_items() -> None:
+    req = CreateOrderRequest(
+        restaurant_id=uuid.uuid4(),
+        dropoff_lat=18.53,
+        dropoff_lng=73.85,
+        items=[
+            {"name": "Biryani", "quantity": 2, "unit_price": 199.50},
+            {"name": "Raita", "qty": 1, "price": 45},
+        ],
+    )
+    assert req.resolved_total() == Decimal("444.00")
+
+
+def test_create_order_request_accepts_explicit_total_with_unpriced_items() -> None:
+    req = CreateOrderRequest(
+        restaurant_id=uuid.uuid4(),
+        dropoff_lat=18.53,
+        dropoff_lng=73.85,
+        items=[{"name": "Thali", "qty": 1}],
+        total=Decimal("250"),
+    )
+    assert req.resolved_total() == Decimal("250.00")
+
+
+def test_create_order_request_validation_failures() -> None:
+    rest_id = uuid.uuid4()
+    with pytest.raises(ValidationError):
+        CreateOrderRequest(restaurant_id=rest_id, dropoff_lat=18.5, dropoff_lng=73.8)
+    with pytest.raises(ValidationError):
+        CreateOrderRequest(
+            restaurant_id=rest_id,
+            dropoff_lat=18.5,
+            dropoff_lng=73.8,
+            items=[{"name": "Mystery"}],
+        )
+    with pytest.raises(ValidationError):
+        CreateOrderRequest(
+            restaurant_id=rest_id,
+            dropoff_lat=95.0,
+            dropoff_lng=73.8,
+            total=Decimal("100"),
+        )
+
+
+def test_canonical_request_hash_is_deterministic_and_sensitive() -> None:
+    rest_id = uuid.uuid4()
+    h1 = compute_request_hash(
+        restaurant_id=rest_id,
+        dropoff_lat=18.5204123,
+        dropoff_lng=73.8567123,
+        items=[{"name": "Tea", "qty": 1}],
+        total=Decimal("50.00"),
+    )
+    h2 = compute_request_hash(
+        restaurant_id=rest_id,
+        dropoff_lat=18.5204123,
+        dropoff_lng=73.8567123,
+        items=[{"qty": 1, "name": "Tea"}],
+        total=Decimal("50.00"),
+    )
+    h3 = compute_request_hash(
+        restaurant_id=rest_id,
+        dropoff_lat=18.5204123,
+        dropoff_lng=73.8567123,
+        items=[{"qty": 2, "name": "Tea"}],
+        total=Decimal("50.00"),
+    )
+    assert h1 == h2
+    assert h1 != h3
+
+
+def test_idempotency_key_normalization() -> None:
+    assert _normalize_idempotency_key("  key-123  ") == "key-123"
+    with pytest.raises(AppError) as missing:
+        _normalize_idempotency_key(None)
+    assert missing.value.status_code == 400
+    assert missing.value.code == "MISSING_IDEMPOTENCY_KEY"
+
+    with pytest.raises(AppError) as blank:
+        _normalize_idempotency_key("   ")
+    assert blank.value.status_code == 400
+
+    with pytest.raises(AppError) as too_long:
+        _normalize_idempotency_key("x" * 256)
+    assert too_long.value.status_code == 400
+
+
+def test_parse_signature_header_variants() -> None:
+    sig = "a" * 64
+    assert parse_signature_header(f"t=1700000000,v1={sig}") == (1700000000, sig)
+    assert parse_signature_header(f"t=1700000000, v1={sig.upper()}") == (1700000000, sig)
+
+    for bad in (
+        None,
+        "",
+        "invalid",
+        f"t=abc,v1={sig}",
+        "t=1700000000,v1=short",
+        f"t=1700000000,t=1700000001,v1={sig}",
+        "v1=" + sig,
+    ):
+        with pytest.raises(AppError) as exc:
+            parse_signature_header(bad)
+        assert exc.value.status_code == 401
+        assert exc.value.code == "INVALID_WEBHOOK_SIGNATURE"
+
+
+def test_verify_webhook_signature_valid_tampered_and_expired() -> None:
+    settings = Settings(
+        _env_file=None,
+        payment_webhook_secret="unit_test_secret_value",
+        payment_webhook_tolerance_seconds=300,
+    )
+    now = int(time.time())
+    body = b'{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"1","amount":100}}'
+    header = _sign(body, "unit_test_secret_value", now)
+
+    assert (
+        verify_webhook_signature(
+            signature_header=header,
+            raw_body=body,
+            settings=settings,
+            now_unix=now,
+        )
+        == now
+    )
+
+    # Tampered raw body (even single whitespace change) must fail HMAC check
+    with pytest.raises(AppError) as tampered:
+        verify_webhook_signature(
+            signature_header=header,
+            raw_body=body + b" ",
+            settings=settings,
+            now_unix=now,
+        )
+    assert tampered.value.status_code == 401
+    assert tampered.value.code == "INVALID_WEBHOOK_SIGNATURE"
+
+    # Expired timestamp (> 300s skew) must fail replay check
+    stale_ts = now - 301
+    stale_header = _sign(body, "unit_test_secret_value", stale_ts)
+    with pytest.raises(AppError) as expired:
+        verify_webhook_signature(
+            signature_header=stale_header,
+            raw_body=body,
+            settings=settings,
+            now_unix=now,
+        )
+    assert expired.value.status_code == 401
+    assert expired.value.code == "WEBHOOK_TIMESTAMP_EXPIRED"
+
+    # Far-future timestamp (> 300s skew) must fail replay check
+    future_ts = now + 301
+    future_header = _sign(body, "unit_test_secret_value", future_ts)
+    with pytest.raises(AppError) as future_exc:
+        verify_webhook_signature(
+            signature_header=future_header,
+            raw_body=body,
+            settings=settings,
+            now_unix=now,
+        )
+    assert future_exc.value.status_code == 401
+    assert future_exc.value.code == "WEBHOOK_TIMESTAMP_EXPIRED"
+
+
+def test_dispatch_enqueue_order_stub_registered() -> None:
+    assert "dispatch.enqueue_order" in celery_app.tasks
+    result = enqueue_order_dispatch("order-123")
+    assert result["status"] == "queued_stub"
+    assert result["order_id"] == "order-123"

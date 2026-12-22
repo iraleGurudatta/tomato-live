@@ -55,6 +55,11 @@ class Settings(BaseSettings):
         default=SecretStr("replace_with_webhook_secret"),
         description="HMAC-SHA256 signing secret for payment webhooks.",
     )
+    payment_webhook_tolerance_seconds: int = Field(
+        default=300,
+        ge=1,
+        description="Maximum allowed absolute skew (seconds) for webhook replay protection.",
+    )
 
     # JWT configuration placeholders (auth not implemented in foundation stage)
     jwt_secret_key: SecretStr = Field(

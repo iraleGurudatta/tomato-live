@@ -8,14 +8,14 @@
 
 | Method | Endpoint | Status |
 |---|---|---|
-| `POST` | `/api/orders` | NOT IMPLEMENTED |
-| `POST` | `/api/orders/{id}/status` | NOT IMPLEMENTED |
+| `POST` | `/api/orders` | IMPLEMENTED (Stage 3, `Idempotency-Key` required) |
+| `POST` | `/api/orders/{id}/status` | IMPLEMENTED (Stage 3, strict state machine + row lock) |
 | `POST` | `/api/riders/{id}/location` | NOT IMPLEMENTED |
 | `POST` | `/api/riders/{id}/offers/{offerId}/accept` | NOT IMPLEMENTED |
-| `GET` | `/api/orders/{id}` | NOT IMPLEMENTED |
+| `GET` | `/api/orders/{id}` | IMPLEMENTED (Stage 3, actor ownership RBAC) |
 | `GET` | `/api/orders/{id}/track` | NOT IMPLEMENTED |
 | `GET` | `/api/riders/{id}/offers` | NOT IMPLEMENTED |
-| `POST` | `/api/payments/webhook` | NOT IMPLEMENTED |
+| `POST` | `/api/payments/webhook` | IMPLEMENTED (Stage 3, HMAC-SHA256 + idempotency) |
 | `POST` | `/api/support/ask` | NOT IMPLEMENTED |
 | `POST` | `/api/eval/actors` | IMPLEMENTED (Stage 2, gated by `ENABLE_EVAL_ENDPOINTS`) |
 | `GET` | `/docs` | IMPLEMENTED (Foundation) |
