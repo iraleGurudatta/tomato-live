@@ -5,6 +5,7 @@ from celery.signals import worker_process_shutdown
 
 from app.core.config import get_settings
 from app.database.session import close_sync_db
+from app.infrastructure.redis.client import close_sync_redis
 
 
 def create_celery_app() -> Celery:
@@ -33,7 +34,12 @@ def create_celery_app() -> Celery:
             "*": {"max_retries": settings.celery_task_max_retries},
         },
         result_expires=3600,
-        beat_schedule={},
+        beat_schedule={
+            "prune-stale-riders-every-30s": {
+                "task": "locations.prune_stale_riders",
+                "schedule": 30.0,
+            },
+        },
     )
 
     celery_app.autodiscover_tasks(["app.infrastructure.celery"])
@@ -41,9 +47,10 @@ def create_celery_app() -> Celery:
 
 
 @worker_process_shutdown.connect
-def _dispose_worker_db_pool(**_kwargs: object) -> None:
-    """Ensure any synchronous SQLAlchemy engine opened by a worker process closes cleanly."""
+def _dispose_worker_resources(**_kwargs: object) -> None:
+    """Ensure any synchronous SQLAlchemy/Redis pools opened by a worker close cleanly."""
     close_sync_db()
+    close_sync_redis()
 
 
 celery_app = create_celery_app()

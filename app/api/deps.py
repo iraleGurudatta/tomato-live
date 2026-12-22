@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.security import decode_access_token
+from app.core.security import TokenPayload, decode_access_token
 from app.database.session import get_async_session
 from app.models.actor import Actor, ActorRole
 from app.repositories import actor_repository
@@ -29,20 +29,28 @@ AsyncSessionDep = Annotated[AsyncSession, Depends(get_async_session)]
 BearerCredentialsDep = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)]
 
 
-async def get_current_actor(
+async def get_token_payload(
     credentials: BearerCredentialsDep,
-    session: AsyncSessionDep,
     settings: SettingsDep,
-) -> Actor:
-    """Authenticate the caller via Bearer JWT and load their active Actor record."""
+) -> TokenPayload:
+    """Verify Bearer JWT cryptographically with ZERO database queries (hot-path safe)."""
     if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
         raise AppError(
             "Authentication credentials were not provided.",
             code="missing_token",
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+    return decode_access_token(credentials.credentials, settings)
 
-    token_payload = decode_access_token(credentials.credentials, settings)
+
+TokenPayloadDep = Annotated[TokenPayload, Depends(get_token_payload)]
+
+
+async def get_current_actor(
+    token_payload: TokenPayloadDep,
+    session: AsyncSessionDep,
+) -> Actor:
+    """Authenticate the caller via Bearer JWT and load their active Actor record."""
     actor = await actor_repository.get_actor_by_id(session, token_payload.sub)
     if actor is None or not actor.is_active:
         raise AppError(

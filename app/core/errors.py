@@ -1,6 +1,7 @@
 """Application exception types and consistent FastAPI error handlers."""
 
 import logging
+import math
 from typing import Any
 
 from fastapi import FastAPI, Request, status
@@ -40,6 +41,17 @@ class DependencyUnavailableError(AppError):
         )
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Ensure non-finite floats (NaN/Infinity) never crash JSON error responses."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def _error_payload(
     *,
     code: str,
@@ -76,7 +88,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             content=_error_payload(
                 code="validation_error",
                 message="Request validation failed.",
-                details=list(exc.errors()),
+                details=_sanitize_json_value(list(exc.errors())),
             ),
         )
 
