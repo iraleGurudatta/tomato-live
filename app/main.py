@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.routes.auth import router as auth_router
+from app.api.routes.eval import router as eval_router
 from app.api.routes.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
@@ -40,8 +42,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title=resolved_settings.app_name,
         version="0.1.0",
         description=(
-            "Tomato Live backend foundation (India AI Open 2026 Round 2). "
-            "Business endpoints are intentionally NOT IMPLEMENTED in this stage."
+            "Tomato Live backend (India AI Open 2026 Round 2). "
+            "Stage 2 active: Auth, RBAC, and gated evaluation actor hook."
         ),
         debug=resolved_settings.app_debug,
         docs_url="/docs",
@@ -53,6 +55,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(auth_router)
+    app.include_router(eval_router)
 
     return app
 

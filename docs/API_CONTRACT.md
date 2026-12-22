@@ -17,8 +17,16 @@
 | `GET` | `/api/riders/{id}/offers` | NOT IMPLEMENTED |
 | `POST` | `/api/payments/webhook` | NOT IMPLEMENTED |
 | `POST` | `/api/support/ask` | NOT IMPLEMENTED |
-| `POST` | `/api/eval/actors` | NOT IMPLEMENTED |
+| `POST` | `/api/eval/actors` | IMPLEMENTED (Stage 2, gated by `ENABLE_EVAL_ENDPOINTS`) |
 | `GET` | `/docs` | IMPLEMENTED (Foundation) |
+
+## Auth Endpoints (Implemented in Stage 2)
+
+| Method | Endpoint | Status |
+|---|---|---|
+| `POST` | `/api/auth/register` | IMPLEMENTED (customer, restaurant, rider; rejects `admin` with `403`) |
+| `POST` | `/api/auth/login` | IMPLEMENTED |
+| `GET` | `/api/auth/me` | IMPLEMENTED (Bearer JWT required) |
 
 ## Required Payload & Response Contracts
 
