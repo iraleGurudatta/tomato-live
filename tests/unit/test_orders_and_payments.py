@@ -12,7 +12,6 @@ from pydantic import ValidationError
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.infrastructure.celery.celery_app import celery_app
-from app.infrastructure.celery.tasks import enqueue_order_dispatch
 from app.schemas.order import CreateOrderRequest
 from app.services.order_service import _normalize_idempotency_key, compute_request_hash
 from app.services.payment_service import parse_signature_header, verify_webhook_signature
@@ -192,8 +191,11 @@ def test_verify_webhook_signature_valid_tampered_and_expired() -> None:
     assert future_exc.value.code == "WEBHOOK_TIMESTAMP_EXPIRED"
 
 
-def test_dispatch_enqueue_order_stub_registered() -> None:
+def test_dispatch_tasks_and_beat_sweeper_registered() -> None:
     assert "dispatch.enqueue_order" in celery_app.tasks
-    result = enqueue_order_dispatch("order-123")
-    assert result["status"] == "queued_stub"
-    assert result["order_id"] == "order-123"
+    assert "dispatch.handle_offer_timeout" in celery_app.tasks
+    assert "dispatch.sweep_offers_and_unassigned" in celery_app.tasks
+    sweep = celery_app.conf.beat_schedule.get("sweep-offers-and-unassigned-every-5s")
+    assert sweep is not None
+    assert sweep["task"] == "dispatch.sweep_offers_and_unassigned"
+    assert sweep["schedule"] == 5.0

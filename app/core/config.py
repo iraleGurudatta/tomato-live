@@ -69,9 +69,11 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = Field(default=60, ge=1)
 
-    # Domain timing thresholds preserved for upcoming modules
+    # Domain timing & dispatch thresholds preserved for upcoming modules
     rider_location_stale_seconds: int = Field(default=60, ge=1)
     offer_expiry_seconds: int = Field(default=30, ge=1)
+    dispatch_initial_radius_km: float = Field(default=5.0, gt=0)
+    dispatch_max_radius_km: float = Field(default=20.0, gt=0)
 
     @field_validator("database_url_async")
     @classmethod

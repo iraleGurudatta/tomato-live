@@ -46,8 +46,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.1.0",
         description=(
             "Tomato Live backend (India AI Open 2026 Round 2). "
-            "Stage 4 active: Auth, Eval Actors, Orders, Signed Payment Webhook, "
-            "and Redis GEO Rider Locations."
+            "Stage 5 active: Auth, Eval Actors, Orders, Signed Payment Webhook, "
+            "Redis GEO Locations, and Race-Safe Async Dispatch."
         ),
         debug=resolved_settings.app_debug,
         docs_url="/docs",

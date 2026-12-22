@@ -39,6 +39,10 @@ def create_celery_app() -> Celery:
                 "task": "locations.prune_stale_riders",
                 "schedule": 30.0,
             },
+            "sweep-offers-and-unassigned-every-5s": {
+                "task": "dispatch.sweep_offers_and_unassigned",
+                "schedule": 5.0,
+            },
         },
     )
 

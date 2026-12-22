@@ -1,4 +1,4 @@
-"""Infrastructure, periodic cleanup, and stub Celery tasks."""
+"""Infrastructure, periodic cleanup, and async dispatch Celery tasks."""
 
 import logging
 from datetime import UTC, datetime
@@ -8,6 +8,7 @@ from app.core.config import get_settings
 from app.infrastructure.celery.celery_app import celery_app
 from app.infrastructure.redis.client import init_sync_redis
 from app.infrastructure.redis.geo import prune_stale_riders
+from app.services import dispatch as dispatch_service
 
 logger = logging.getLogger(__name__)
 
@@ -23,15 +24,39 @@ def health_ping() -> dict[str, str]:
 
 
 @celery_app.task(name="dispatch.enqueue_order")
-def enqueue_order_dispatch(order_id: str) -> dict[str, str]:
-    """Stub dispatch task queued after an order transitions ACCEPTED -> READY.
+def enqueue_order_dispatch(order_id: str) -> dict[str, Any]:
+    """Asynchronously match a READY order to the nearest eligible online rider."""
+    settings = get_settings()
+    redis_client = init_sync_redis(settings)
+    result = dispatch_service.dispatch_order_sync(
+        order_id,
+        redis_client=redis_client,
+        settings=settings,
+    )
+    logger.info("Processed dispatch.enqueue_order", extra=result)
+    return result
 
-    Actual Redis GEO matching and rider offer creation will be implemented in Stage 5.
-    """
+
+@celery_app.task(name="dispatch.handle_offer_timeout")
+def handle_offer_timeout(offer_id: str) -> dict[str, Any]:
+    """Expire a timed-out PENDING offer and trigger redispatch to the next rider."""
+    settings = get_settings()
+    result = dispatch_service.handle_offer_timeout_sync(offer_id, settings=settings)
+    logger.info("Processed dispatch.handle_offer_timeout", extra=result)
+    return result
+
+
+@celery_app.task(name="dispatch.sweep_offers_and_unassigned")
+def sweep_offers_and_unassigned() -> dict[str, Any]:
+    """Periodic 5s Beat fallback sweeper for expired offers and stranded READY orders."""
+    settings = get_settings()
+    result = dispatch_service.sweep_offers_and_unassigned_sync(settings=settings)
+    if result["expired_offers"] or result["requeued_orders"]:
+        logger.info("Dispatch sweeper recovered work", extra=result)
     return {
-        "status": "queued_stub",
-        "task": "dispatch.enqueue_order",
-        "order_id": order_id,
+        "status": "ok",
+        "task": "dispatch.sweep_offers_and_unassigned",
+        **result,
         "timestamp": datetime.now(tz=UTC).isoformat(),
     }
 

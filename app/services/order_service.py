@@ -14,9 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.infrastructure.celery.tasks import enqueue_order_dispatch
+from app.infrastructure.redis.client import get_redis
+from app.infrastructure.redis.locks import remove_rider_active_order_async
+from app.infrastructure.redis.pubsub import publish_tracking_events_async
 from app.models.actor import Actor, ActorRole
 from app.models.order import Order, OrderStatus, PaymentStatus
-from app.repositories import order_repository
+from app.repositories import dispatch_repository, order_repository
 from app.schemas.order import CreateOrderRequest, OrderResponse, OrderStatusUpdateRequest
 
 logger = logging.getLogger(__name__)
@@ -297,8 +300,14 @@ async def update_order_status(
                     code="FORBIDDEN",
                     status_code=status.HTTP_403_FORBIDDEN,
                 )
+            # Lock order (already held) -> riders -> dispatch_offers
             if order.rider_id is not None:
                 await _decrement_rider_active_orders(session, order.rider_id)
+            await dispatch_repository.cancel_pending_offers_for_order(
+                session,
+                order_id=order.id,
+                now=now,
+            )
 
         order.status = OrderStatus.CANCELLED.value
         order.cancelled_at = now
@@ -364,17 +373,50 @@ async def update_order_status(
         note=payload.reason,
     )
 
+    order_id_str = str(order.id)
+    assigned_rider_id_str = str(order.rider_id) if order.rider_id is not None else None
+    new_status_str = target.value
+
     await session.commit()
     await session.refresh(order)
+
+    # Best-effort post-commit Redis cleanup & tracking Pub/Sub notification
+    if new_status_str in {
+        OrderStatus.PICKED_UP.value,
+        OrderStatus.DELIVERED.value,
+        OrderStatus.CANCELLED.value,
+        OrderStatus.READY.value,
+    }:
+        try:
+            redis = get_redis()
+            if assigned_rider_id_str is not None and new_status_str in {
+                OrderStatus.DELIVERED.value,
+                OrderStatus.CANCELLED.value,
+            }:
+                await remove_rider_active_order_async(redis, assigned_rider_id_str, order_id_str)
+            await publish_tracking_events_async(
+                redis,
+                {
+                    order_id_str: {
+                        "type": "order.status_changed",
+                        "order_id": order_id_str,
+                        "rider_id": assigned_rider_id_str,
+                        "status": new_status_str,
+                        "timestamp": now.isoformat(),
+                    }
+                },
+            )
+        except RuntimeError:
+            logger.debug("Redis client not initialized; skipping post-commit tracking event")
 
     # Enqueue dispatch asynchronously strictly AFTER the DB transaction commits.
     if should_enqueue_dispatch:
         try:
-            enqueue_order_dispatch.delay(str(order.id))
+            enqueue_order_dispatch.delay(order_id_str)
         except Exception:
             logger.exception(
                 "Failed to enqueue async dispatch task after READY commit",
-                extra={"order_id": str(order.id)},
+                extra={"order_id": order_id_str},
             )
 
     return order_to_response(order)
