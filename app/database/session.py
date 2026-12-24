@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import AsyncGenerator, Generator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -63,6 +63,19 @@ async def close_async_db() -> None:
 
 async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async database session with clean teardown."""
+    if _async_session_factory is None:
+        raise RuntimeError("Async database session factory has not been initialized.")
+    async with _async_session_factory() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+
+
+@asynccontextmanager
+async def async_session_scope() -> AsyncGenerator[AsyncSession, None]:
+    """Short-lived async session context manager (safe for long-lived SSE streams)."""
     if _async_session_factory is None:
         raise RuntimeError("Async database session factory has not been initialized.")
     async with _async_session_factory() as session:

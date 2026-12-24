@@ -75,6 +75,28 @@ class Settings(BaseSettings):
     dispatch_initial_radius_km: float = Field(default=5.0, gt=0)
     dispatch_max_radius_km: float = Field(default=20.0, gt=0)
 
+    # Optional LLM configuration for AI Support (never hardcode API keys)
+    llm_provider: str = "gemini"
+    llm_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Optional LLM API key; empty falls back to deterministic grounded synthesis.",
+    )
+    llm_model: str = "gemini-2.5-flash"
+    llm_timeout_seconds: float = Field(default=8.0, gt=0)
+
+    # Bonus Stage 7: Redis atomic sliding-window rate limiting
+    rate_limit_enabled: bool = True
+    rate_limit_window_seconds: int = Field(default=60, ge=1)
+    rate_limit_default_max_requests: int = Field(default=300, ge=1)
+    rate_limit_auth_max_requests: int = Field(default=30, ge=1)
+    rate_limit_support_max_requests: int = Field(default=30, ge=1)
+
+    # Bonus Stage 7: Surge-aware dispatch & 2-order route batching
+    surge_enabled: bool = True
+    batching_enabled: bool = True
+    batch_max_pickup_distance_km: float = Field(default=0.4, ge=0)
+    batch_max_detour_km: float = Field(default=1.5, ge=0)
+
     @field_validator("database_url_async")
     @classmethod
     def validate_async_dsn(cls, value: str) -> str:

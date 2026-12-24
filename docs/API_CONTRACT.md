@@ -2,7 +2,7 @@
 
 > **Competition:** India AI Open 2026 Round 2 — Software Engineer (Backend)  
 > **Expected workload:** 50,000 orders/day in one city  
-> **Implementation status:** All `/api/*` endpoints below are **NOT IMPLEMENTED** yet. Only infrastructure probes (`GET /health`, `GET /ready`) and `GET /docs` exist in the foundation stage.
+> **Implementation status:** All mandatory competition endpoints (M1–M7), concurrency race tests (G1), load simulator (G2), and Bonus features 1–3 are implemented and verified.
 
 ## Mandatory Endpoints (Exact Paths Must Be Preserved)
 
@@ -13,10 +13,10 @@
 | `POST` | `/api/riders/{id}/location` | IMPLEMENTED (Stage 4, Redis-only hot path, 0 DB queries) |
 | `POST` | `/api/riders/{id}/offers/{offerId}/accept` | IMPLEMENTED (Stage 5, atomic lock order + DB constraints) |
 | `GET` | `/api/orders/{id}` | IMPLEMENTED (Stage 3, actor ownership RBAC) |
-| `GET` | `/api/orders/{id}/track` | NOT IMPLEMENTED |
+| `GET` | `/api/orders/{id}/track` | IMPLEMENTED (Stage 6, SSE + Redis Pub/Sub + dynamic ETA) |
 | `GET` | `/api/riders/{id}/offers` | IMPLEMENTED (Stage 5, exact `{"offers": [{"offer_id", "order_id"}]}`) |
 | `POST` | `/api/payments/webhook` | IMPLEMENTED (Stage 3, HMAC-SHA256 + idempotency) |
-| `POST` | `/api/support/ask` | NOT IMPLEMENTED |
+| `POST` | `/api/support/ask` | IMPLEMENTED (Stage 6, tool-grounded Gemini + deterministic fallback) |
 | `POST` | `/api/eval/actors` | IMPLEMENTED (Stage 2, gated by `ENABLE_EVAL_ENDPOINTS`) |
 | `GET` | `/docs` | IMPLEMENTED (Foundation) |
 
@@ -85,7 +85,7 @@ Required response shape:
 Deployment must support:
 
 ```env
-PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test
+PAYMENT_WEBHOOK_SECRET=<your-webhook-secret>
 ```
 
 Signature header format:

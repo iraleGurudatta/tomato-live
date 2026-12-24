@@ -1,5 +1,6 @@
 """HMAC-SHA256 payment webhook verification and idempotent event processing."""
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -14,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.infrastructure.redis.client import get_redis
+from app.infrastructure.redis.pubsub import publish_tracking_events_async
 from app.models.order import OrderStatus, PaymentStatus
 from app.repositories import order_repository
 from app.schemas.payment import PaymentWebhookEventPayload, PaymentWebhookResponse
@@ -201,10 +204,28 @@ async def process_payment_webhook(
         )
         result_status = "payment_failed"
 
+    order_id_str = str(order.id)
+    final_status_str = order.status
     await session.commit()
+
+    if result_status == "processed":
+        with contextlib.suppress(RuntimeError):
+            await publish_tracking_events_async(
+                get_redis(),
+                {
+                    order_id_str: {
+                        "type": "order.status_changed",
+                        "order_id": order_id_str,
+                        "rider_id": None,
+                        "status": final_status_str,
+                        "timestamp": datetime.now(tz=UTC).isoformat(),
+                    }
+                },
+            )
+
     return PaymentWebhookResponse(
         status=result_status,
         event_id=payload.id,
-        order_id=str(order.id),
-        order_status=order.status,
+        order_id=order_id_str,
+        order_status=final_status_str,
     )

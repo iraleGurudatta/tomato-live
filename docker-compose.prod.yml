@@ -1,0 +1,193 @@
+name: tomato-live-prod
+
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-production}
+  APP_DEBUG: "false"
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  API_HOST: "0.0.0.0"
+  API_PORT: "8000"
+  DATABASE_URL_ASYNC: ${DATABASE_URL_ASYNC:?DATABASE_URL_ASYNC must be set}
+  DATABASE_URL_SYNC: ${DATABASE_URL_SYNC:?DATABASE_URL_SYNC must be set}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/2}
+  CELERY_TIMEZONE: ${CELERY_TIMEZONE:-UTC}
+  CELERY_TASK_DEFAULT_RETRY_DELAY: ${CELERY_TASK_DEFAULT_RETRY_DELAY:-5}
+  CELERY_TASK_MAX_RETRIES: ${CELERY_TASK_MAX_RETRIES:-3}
+  ENABLE_EVAL_ENDPOINTS: ${ENABLE_EVAL_ENDPOINTS:-false}
+  PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?PAYMENT_WEBHOOK_SECRET must be set}
+  PAYMENT_WEBHOOK_TOLERANCE_SECONDS: ${PAYMENT_WEBHOOK_TOLERANCE_SECONDS:-300}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-60}
+  RIDER_LOCATION_STALE_SECONDS: ${RIDER_LOCATION_STALE_SECONDS:-60}
+  OFFER_EXPIRY_SECONDS: ${OFFER_EXPIRY_SECONDS:-30}
+  DISPATCH_INITIAL_RADIUS_KM: ${DISPATCH_INITIAL_RADIUS_KM:-5.0}
+  DISPATCH_MAX_RADIUS_KM: ${DISPATCH_MAX_RADIUS_KM:-20.0}
+  LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+  LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-8.0}
+  RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+  RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+  RATE_LIMIT_DEFAULT_MAX_REQUESTS: ${RATE_LIMIT_DEFAULT_MAX_REQUESTS:-300}
+  RATE_LIMIT_AUTH_MAX_REQUESTS: ${RATE_LIMIT_AUTH_MAX_REQUESTS:-30}
+  RATE_LIMIT_SUPPORT_MAX_REQUESTS: ${RATE_LIMIT_SUPPORT_MAX_REQUESTS:-30}
+  SURGE_ENABLED: ${SURGE_ENABLED:-true}
+  BATCHING_ENABLED: ${BATCHING_ENABLED:-true}
+  BATCH_MAX_PICKUP_DISTANCE_KM: ${BATCH_MAX_PICKUP_DISTANCE_KM:-0.4}
+  BATCH_MAX_DETOUR_KM: ${BATCH_MAX_DETOUR_KM:-1.5}
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tomato_live}
+      POSTGRES_USER: ${POSTGRES_USER:-tomato_live}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tomato_live} -d ${POSTGRES_DB:-tomato_live}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "512mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--workers",
+        "2",
+        "--proxy-headers",
+        "--forwarded-allow-ips=*",
+      ]
+    environment: *app-env
+    networks:
+      - internal
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    command:
+      [
+        "celery",
+        "-A",
+        "app.infrastructure.celery.celery_app:celery_app",
+        "worker",
+        "--loglevel=info",
+        "--concurrency=4",
+      ]
+    environment: *app-env
+    networks:
+      - internal
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    command:
+      [
+        "celery",
+        "-A",
+        "app.infrastructure.celery.celery_app:celery_app",
+        "beat",
+        "--loglevel=info",
+        "--schedule=/tmp/celerybeat-schedule",
+      ]
+    environment: *app-env
+    networks:
+      - internal
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+    depends_on:
+      api:
+        condition: service_healthy
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

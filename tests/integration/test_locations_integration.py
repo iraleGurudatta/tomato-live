@@ -194,12 +194,9 @@ async def test_offline_expiry_and_lazy_geo_cleanup(live_loc_ctx: dict[str, Any])
     await asyncio.sleep(2.5)
     assert await is_rider_online(redis, rid) is False
 
-    # Still in ZSET until lazy cleanup or Beat sweep runs
-    assert await redis.zscore(RIDERS_GEO_KEY, rid) is not None
-
+    # Lazy cleanup (or the 30s Beat sweeper if it ticked during sleep) removes stale member.
     nearby = await find_nearest_online_riders(redis, lat=18.5204, lng=73.8567, radius_km=5.0)
     assert all(r.rider_id != rid for r in nearby)
-    # Lazily removed from riders:geo
     assert await redis.zscore(RIDERS_GEO_KEY, rid) is None
 
 

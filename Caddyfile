@@ -1,0 +1,18 @@
+{$DOMAIN:localhost} {
+	encode gzip
+
+	reverse_proxy api:8000 {
+		# Disable response buffering so SSE streams (/api/orders/{id}/track) flush in real time.
+		flush_interval -1
+
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote_host}
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+}

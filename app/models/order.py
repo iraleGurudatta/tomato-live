@@ -121,6 +121,17 @@ class Order(Base):
     dropoff_lng: Mapped[float] = mapped_column(Float, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        index=True,
+        nullable=True,
+    )
+    surge_multiplier: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=1.0,
+        server_default="1.0",
+    )
 
     placed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -3,12 +3,14 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi.responses import StreamingResponse
 
-from app.api.deps import AsyncSessionDep, CurrentActorDep, require_roles
+from app.api.deps import AsyncSessionDep, CurrentActorDep, SseTokenPayloadDep, require_roles
+from app.infrastructure.redis.client import get_redis
 from app.models.actor import Actor, ActorRole
 from app.schemas.order import CreateOrderRequest, OrderResponse, OrderStatusUpdateRequest
-from app.services import order_service
+from app.services import order_service, tracking
 
 router = APIRouter(prefix="/api/orders", tags=["Orders"])
 
@@ -77,4 +79,31 @@ async def update_order_status(
         order_id=order_id,
         actor=actor,
         payload=payload,
+    )
+
+
+@router.get(
+    "/{order_id}/track",
+    status_code=status.HTTP_200_OK,
+    summary="Stream live order status, rider location, and dynamic ETA over SSE",
+)
+async def track_order(
+    order_id: uuid.UUID,
+    request: Request,
+    token: SseTokenPayloadDep,
+) -> StreamingResponse:
+    initial_state = await tracking.authorize_and_load_order_snapshot(order_id, token)
+    return StreamingResponse(
+        tracking.stream_order_tracking(
+            request=request,
+            redis=get_redis(),
+            order_id=order_id,
+            initial_state=initial_state,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )

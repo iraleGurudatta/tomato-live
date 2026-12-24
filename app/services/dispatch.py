@@ -1,9 +1,10 @@
-"""Race-safe async dispatch engine (Celery sync) and offer API services (FastAPI async).
+"""Race-safe async dispatch engine with surge-aware scoring and 2-order route batching.
 
 Strict global PostgreSQL lock order across ALL code paths to prevent deadlocks:
-    orders -> riders -> dispatch_offers
+    orders (sorted by UUID when locking >1) -> riders -> dispatch_offers
 """
 
+import contextlib
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -32,11 +33,16 @@ from app.models.dispatch import DispatchOffer, OfferStatus
 from app.models.order import Order, OrderStatus
 from app.repositories import dispatch_repository, order_repository
 from app.schemas.dispatch import OfferActionResponse, RiderOfferItem, RiderOffersResponse
+from app.services.batching import BatchEvaluation, evaluate_batch_candidate
+from app.services.surge import get_zone_surge_sync, widened_search_radius_km
 
 logger = logging.getLogger(__name__)
 
 _RETRY_NO_RIDER_COUNTDOWN_SECONDS = 3
 _GEO_CANDIDATE_COUNT = 50
+_BATCH_SCORE_BONUS = 100.0
+_BATCH_DETOUR_PENALTY_PER_KM = 0.25
+_SURGE_SPARE_CAPACITY_BONUS = 0.15
 
 
 def _utc_now() -> datetime:
@@ -97,17 +103,143 @@ def _active_pending_offer_count_sync(
     return int(session.execute(stmt).scalar_one())
 
 
+def _rank_candidates(
+    session: Session,
+    *,
+    order: Order,
+    candidates: list[NearbyRider],
+    surge_multiplier: float,
+    settings: Settings,
+    now: datetime,
+) -> list[tuple[float, NearbyRider, BatchEvaluation | None]]:
+    """Score online riders combining distance, surge spare capacity, and 2-order batch bonus."""
+    if not candidates:
+        return []
+
+    cand_uuids: list[uuid.UUID] = []
+    for cand in candidates:
+        with contextlib.suppress(ValueError):
+            cand_uuids.append(uuid.UUID(cand.rider_id))
+    if not cand_uuids:
+        return []
+
+    rider_rows = {
+        row.actor_id: row
+        for row in session.execute(select(Rider).where(Rider.actor_id.in_(cand_uuids)))
+        .scalars()
+        .all()
+    }
+
+    pending_counts = {
+        row[0]: int(row[1])
+        for row in session.execute(
+            select(DispatchOffer.rider_id, func.count())
+            .where(
+                DispatchOffer.rider_id.in_(cand_uuids),
+                DispatchOffer.status == OfferStatus.PENDING.value,
+                DispatchOffer.expires_at > now,
+            )
+            .group_by(DispatchOffer.rider_id)
+        ).all()
+    }
+
+    active_orders_by_rider: dict[uuid.UUID, list[Order]] = {}
+    if settings.batching_enabled:
+        batch_rider_ids = [
+            rid
+            for rid, r_row in rider_rows.items()
+            if r_row.active_order_count == 1
+            and r_row.capacity >= 2
+            and pending_counts.get(rid, 0) == 0
+        ]
+        if batch_rider_ids:
+            existing_orders = (
+                session.execute(
+                    select(Order).where(
+                        Order.rider_id.in_(batch_rider_ids),
+                        Order.status == OrderStatus.READY.value,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ex_order in existing_orders:
+                if ex_order.rider_id is not None:
+                    active_orders_by_rider.setdefault(ex_order.rider_id, []).append(ex_order)
+
+    ranked: list[tuple[float, NearbyRider, BatchEvaluation | None]] = []
+    for cand in candidates:
+        try:
+            rid = uuid.UUID(cand.rider_id)
+        except ValueError:
+            continue
+        r_row = rider_rows.get(rid)
+        if r_row is None:
+            continue
+        pending = pending_counts.get(rid, 0)
+        spare = r_row.capacity - r_row.active_order_count - pending
+        if spare <= 0:
+            continue
+
+        score = cand.distance_km
+        if surge_multiplier > 1.0:
+            score -= spare * _SURGE_SPARE_CAPACITY_BONUS
+
+        batch_eval: BatchEvaluation | None = None
+        if settings.batching_enabled and r_row.active_order_count == 1 and pending == 0:
+            for partner in active_orders_by_rider.get(rid, []):
+                if partner.id == order.id:
+                    continue
+                candidate_eval = evaluate_batch_candidate(
+                    existing_order_id=partner.id,
+                    existing_status=partner.status,
+                    existing_pickup_lat=partner.pickup_lat,
+                    existing_pickup_lng=partner.pickup_lng,
+                    existing_dropoff_lat=partner.dropoff_lat,
+                    existing_dropoff_lng=partner.dropoff_lng,
+                    new_pickup_lat=order.pickup_lat,
+                    new_pickup_lng=order.pickup_lng,
+                    new_dropoff_lat=order.dropoff_lat,
+                    new_dropoff_lng=order.dropoff_lng,
+                    max_pickup_distance_km=settings.batch_max_pickup_distance_km,
+                    max_detour_km=settings.batch_max_detour_km,
+                )
+                if candidate_eval is not None and (
+                    batch_eval is None or candidate_eval.detour_km < batch_eval.detour_km
+                ):
+                    batch_eval = candidate_eval
+
+            if batch_eval is not None:
+                score -= _BATCH_SCORE_BONUS
+                score += batch_eval.detour_km * _BATCH_DETOUR_PENALTY_PER_KM
+
+        ranked.append((score, cand, batch_eval))
+
+    ranked.sort(key=lambda item: (item[0], item[1].distance_km))
+    return ranked
+
+
 def _try_create_offer_for_candidates(
     session: Session,
     *,
-    order_id: uuid.UUID,
+    order: Order,
     candidates: list[NearbyRider],
     attempt_number: int,
     expires_at: datetime,
+    surge_multiplier: float,
+    settings: Settings,
     now: datetime,
 ) -> DispatchOffer | None:
-    """Iterate candidates nearest-first, lock with SKIP LOCKED, and create a PENDING offer."""
-    for candidate in candidates:
+    """Rank candidates (batch/surge aware), lock with SKIP LOCKED, and create PENDING offer."""
+    ranked = _rank_candidates(
+        session,
+        order=order,
+        candidates=candidates,
+        surge_multiplier=surge_multiplier,
+        settings=settings,
+        now=now,
+    )
+    for _score, candidate, batch_eval in ranked:
         try:
             candidate_uuid = uuid.UUID(candidate.rider_id)
         except ValueError:
@@ -117,7 +249,6 @@ def _try_create_offer_for_candidates(
             select(Rider).where(Rider.actor_id == candidate_uuid).with_for_update(skip_locked=True)
         ).scalar_one_or_none()
         if rider_row is None:
-            # Busy rider locked by another worker/accept — fall through to next candidate.
             continue
 
         pending_count = _active_pending_offer_count_sync(
@@ -128,13 +259,29 @@ def _try_create_offer_for_candidates(
         if rider_row.active_order_count + pending_count >= rider_row.capacity:
             continue
 
+        is_batched = False
+        partner_order_id: uuid.UUID | None = None
+        if batch_eval is not None:
+            partner_state = session.execute(
+                select(Order.status, Order.rider_id).where(Order.id == batch_eval.partner_order_id)
+            ).one_or_none()
+            if (
+                partner_state is not None
+                and partner_state[0] == OrderStatus.READY.value
+                and partner_state[1] == candidate_uuid
+            ):
+                is_batched = True
+                partner_order_id = batch_eval.partner_order_id
+
         offer = DispatchOffer(
             id=uuid.uuid4(),
-            order_id=order_id,
+            order_id=order.id,
             rider_id=candidate_uuid,
             status=OfferStatus.PENDING.value,
             attempt_number=attempt_number,
             distance_km=round(candidate.distance_km, 3),
+            is_batched_offer=is_batched,
+            batch_partner_order_id=partner_order_id,
             expires_at=expires_at,
             created_at=now,
         )
@@ -168,6 +315,8 @@ def dispatch_order_sync(
 
         created_offer_id: str | None = None
         created_rider_id: str | None = None
+        created_is_batched = False
+        surge_multiplier = 1.0
         should_retry_later = False
 
         try:
@@ -192,7 +341,6 @@ def dispatch_order_sync(
                         "rider_id": str(order.rider_id),
                     }
 
-                # Check/expire any existing PENDING offers for this order
                 pending_offers = list(
                     session.execute(
                         select(DispatchOffer)
@@ -216,7 +364,6 @@ def dispatch_order_sync(
                     return {"status": "offer_already_pending", "order_id": order_id_str}
                 session.flush()
 
-                # Gather prior attempts & previously tried riders for this order
                 prior_offers = list(
                     session.execute(
                         select(
@@ -236,10 +383,25 @@ def dispatch_order_sync(
                 pickup_lat = order.pickup_lat
                 pickup_lng = order.pickup_lng
                 expires_at = now + timedelta(seconds=settings.offer_expiry_seconds)
-                radii = _radius_steps(
-                    settings.dispatch_initial_radius_km,
-                    settings.dispatch_max_radius_km,
-                )
+
+                initial_radius_km = settings.dispatch_initial_radius_km
+                if settings.surge_enabled:
+                    surge = get_zone_surge_sync(
+                        session,
+                        redis_client,
+                        lat=pickup_lat,
+                        lng=pickup_lng,
+                        settings=settings,
+                    )
+                    surge_multiplier = surge.surge_multiplier
+                    order.surge_multiplier = surge_multiplier
+                    initial_radius_km = widened_search_radius_km(
+                        settings.dispatch_initial_radius_km,
+                        settings.dispatch_max_radius_km,
+                        surge_multiplier,
+                    )
+
+                radii = _radius_steps(initial_radius_km, settings.dispatch_max_radius_km)
 
                 offer: DispatchOffer | None = None
                 all_seen_candidates: dict[str, NearbyRider] = {}
@@ -259,16 +421,18 @@ def dispatch_order_sync(
                     if untried:
                         offer = _try_create_offer_for_candidates(
                             session,
-                            order_id=order_uuid,
+                            order=order,
                             candidates=untried,
                             attempt_number=max_attempt + 1,
                             expires_at=expires_at,
+                            surge_multiplier=surge_multiplier,
+                            settings=settings,
                             now=now,
                         )
                         if offer is not None:
                             break
 
-                # Pass 2: if every online rider was already tried, allow a fresh round
+                # Pass 2: allow fresh round once every online rider was tried
                 if offer is None and tried_rider_ids and all_seen_candidates:
                     fallback_candidates = sorted(
                         all_seen_candidates.values(),
@@ -276,20 +440,22 @@ def dispatch_order_sync(
                     )
                     offer = _try_create_offer_for_candidates(
                         session,
-                        order_id=order_uuid,
+                        order=order,
                         candidates=fallback_candidates,
                         attempt_number=max_attempt + 1,
                         expires_at=expires_at,
+                        surge_multiplier=surge_multiplier,
+                        settings=settings,
                         now=now,
                     )
 
                 if offer is not None:
                     created_offer_id = str(offer.id)
                     created_rider_id = str(offer.rider_id)
+                    created_is_batched = offer.is_batched_offer
                 else:
                     should_retry_later = True
         except IntegrityError:
-            # Partial unique index `uq_dispatch_offers_one_pending_per_order` backstop hit.
             return {"status": "concurrent_offer_exists", "order_id": order_id_str}
 
         if created_offer_id is not None:
@@ -302,6 +468,8 @@ def dispatch_order_sync(
                 "order_id": order_id_str,
                 "offer_id": created_offer_id,
                 "rider_id": created_rider_id,
+                "is_batched_offer": created_is_batched,
+                "surge_multiplier": surge_multiplier,
             }
 
         if should_retry_later:
@@ -321,7 +489,6 @@ def handle_offer_timeout_sync(offer_id_str: str, *, settings: Settings) -> dict[
     order_id_to_redispatch: str | None = None
 
     with sync_session_scope(settings) as session:
-        # Read immutable order_id first so we lock `orders` BEFORE `dispatch_offers`.
         order_id_ref = session.execute(
             select(DispatchOffer.order_id).where(DispatchOffer.id == offer_uuid)
         ).scalar_one_or_none()
@@ -483,7 +650,6 @@ async def accept_offer(
     """Atomically accept an offer with strict lock order: orders -> riders -> dispatch_offers."""
     authorize_rider_offer_mutation(token, rider_id)
 
-    # Read immutable reference fields first (404 / 403 before acquiring locks).
     offer_ref = await dispatch_repository.get_offer_by_id(session, offer_id)
     if offer_ref is None:
         raise AppError(
@@ -498,9 +664,19 @@ async def accept_offer(
             status_code=status.HTTP_403_FORBIDDEN,
         )
     order_uuid = offer_ref.order_id
+    partner_order_uuid = offer_ref.batch_partner_order_id if offer_ref.is_batched_offer else None
 
-    # STRICT LOCK ORDER: 1. orders -> 2. riders -> 3. dispatch_offers
-    order = await order_repository.get_order_by_id_for_update(session, order_uuid)
+    # STRICT LOCK ORDER: 1. orders (sorted by UUID to prevent AB-BA deadlocks)
+    locked_orders: dict[uuid.UUID, Order] = {}
+    order_uuids_to_lock = sorted(
+        {order_uuid, partner_order_uuid} if partner_order_uuid is not None else {order_uuid}
+    )
+    for oid in order_uuids_to_lock:
+        locked = await order_repository.get_order_by_id_for_update(session, oid)
+        if locked is not None:
+            locked_orders[oid] = locked
+
+    order = locked_orders.get(order_uuid)
     if order is None:
         raise AppError(
             "Order not found.",
@@ -508,6 +684,7 @@ async def accept_offer(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
+    # 2. riders
     rider = await order_repository.get_rider_for_update(session, rider_id)
     if rider is None:
         raise AppError(
@@ -516,6 +693,7 @@ async def accept_offer(
             status_code=status.HTTP_404_NOT_FOUND,
         )
 
+    # 3. dispatch_offers
     offer = await dispatch_repository.get_offer_for_update(session, offer_id)
     if offer is None:
         raise AppError(
@@ -530,7 +708,6 @@ async def accept_offer(
     offer_id_str = str(offer_id)
 
     if offer.status == OfferStatus.PENDING.value and now > offer.expires_at:
-        # Post-timeout accept race: expire offer, commit, redispatch to next rider, return 409.
         offer.status = OfferStatus.EXPIRED.value
         offer.responded_at = now
         await session.commit()
@@ -573,6 +750,15 @@ async def accept_offer(
     offer.responded_at = now
     order.rider_id = rider.actor_id
     rider.active_order_count += 1
+
+    # Assign shared batch_id if batched offer partner is still active with this rider
+    if partner_order_uuid is not None:
+        partner_order = locked_orders.get(partner_order_uuid)
+        if partner_order is not None and partner_order.rider_id == rider.actor_id:
+            shared_batch_id = partner_order.batch_id or uuid.uuid4()
+            partner_order.batch_id = shared_batch_id
+            order.batch_id = shared_batch_id
+
     order_repository.add_status_history(
         session,
         order_id=order.id,
@@ -592,7 +778,6 @@ async def accept_offer(
             status_code=status.HTTP_409_CONFLICT,
         ) from exc
 
-    # Post-commit best-effort Redis sync for live location Pub/Sub & SSE tracking
     await add_rider_active_order_async(redis, rider_id_str, order_id_str)
     await publish_tracking_events_async(
         redis,
@@ -640,7 +825,6 @@ async def decline_offer(
         )
     order_uuid = offer_ref.order_id
 
-    # Strict lock order: orders -> dispatch_offers
     order = await order_repository.get_order_by_id_for_update(session, order_uuid)
     if order is None:
         raise AppError(

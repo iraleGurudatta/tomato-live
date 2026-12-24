@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable
 from typing import Annotated
 
-from fastapi import Depends, Request, status
+from fastapi import Depends, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,6 +44,30 @@ async def get_token_payload(
 
 
 TokenPayloadDep = Annotated[TokenPayload, Depends(get_token_payload)]
+
+
+async def get_sse_token_payload(
+    credentials: BearerCredentialsDep,
+    settings: SettingsDep,
+    token: Annotated[str | None, Query()] = None,
+) -> TokenPayload:
+    """Authenticate SSE clients via Authorization Bearer header or `?token=` query param."""
+    if (
+        credentials is not None
+        and credentials.scheme.lower() == "bearer"
+        and credentials.credentials
+    ):
+        return decode_access_token(credentials.credentials, settings)
+    if token and token.strip():
+        return decode_access_token(token.strip(), settings)
+    raise AppError(
+        "Authentication credentials were not provided.",
+        code="missing_token",
+        status_code=status.HTTP_401_UNAUTHORIZED,
+    )
+
+
+SseTokenPayloadDep = Annotated[TokenPayload, Depends(get_sse_token_payload)]
 
 
 async def get_current_actor(
