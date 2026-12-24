@@ -266,14 +266,17 @@ data: {"type":"rider.location","order_id":"<uuid>","status":"PICKED_UP","rider_i
 
 ### Latest Measured Simulator Benchmark (`scripts/simulate.py`)
 
-Verified live against local Docker Compose (50-order / 25-rider smoke test, `--verify-db`):
-- **Orders created / accepted / ready / assigned / delivered:** `50 / 50 / 50 / 50 / 50` (`0` failed)
+Verified live against local Docker Compose (full competition-scale **300 orders / 100 riders / 20 restaurants / 100 customers over 120s**, `--verify-db`, elapsed `3m 18s`):
+- **Orders created / accepted / ready / assigned / delivered:** `300 / 300 / 300 / 300 / 300` (`0` failed)
+- **Batched orders / pairs (Bonus B3):** `38 / 19` live 2-order route-batched pairs formed under load
 - **Idempotent retries matched:** `3 / 3`
 - **SSE & AI Support spot checks:** `5 / 5` & `5 / 5`
-- **Dispatch assignment latency (p50 / p95 / max):** `0.61s / 1.047s / 1.078s`
+- **Dispatch assignment latency (p50 / p95 / max):** `2.391s / 10.968s / 18.406s`
+- **Peak surge multiplier observed:** `1.0x`
 - **Hard invariants:** `double_assignments = 0`, `capacity_violations = 0`, `http_429 = 0`, `http_5xx = 0`
+- **Result:** **`PASS`**
 
-*(Run `scripts/simulate.py --orders 300 --riders 100 --duration-seconds 120 --verify-db` to capture full competition-scale numbers against your deployed host.)*
+*(Local smoke test — 50 orders / 25 riders over 20s: `50/50` delivered, p50 `0.61s`, p95 `1.047s`, max `1.078s`, `0` violations.)*
 
 ---
 
