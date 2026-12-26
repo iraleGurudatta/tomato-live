@@ -111,3 +111,5 @@ class OrderResponse(BaseModel):
     delivered_at: datetime | None = None
     cancelled_at: datetime | None = None
     cancel_reason: str | None = None
+    batch_id: str | None = None
+    surge_multiplier: float = 1.0

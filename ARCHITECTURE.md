@@ -136,3 +136,19 @@ Neither path can assign an expired offer, drop the order, or issue two active of
 - **Modular monolith with separate worker & beat containers:** Keeps ACID transactions simple for dispatch/batching/webhooks while scaling worker concurrency independently of HTTP traffic and keeping Beat strictly singleton.
 - **Deterministic tool-execution fallback for AI Support:** `POST /api/support/ask` invokes Groq OpenAI-compatible function calling (default `openai/gpt-oss-120b`) when `LLM_API_KEY` is present, always populates structured `order_status`/`delay_reason`/`eta_minutes` directly from authoritative DB/Redis tools, and synthesizes a strictly grounded fallback answer on empty key, `429`, or timeout.
 - **Per-JWT-actor rate limiting:** Keying Redis Lua sliding-window buckets by verified JWT `sub` prevents an automated evaluator running 100 riders from one server IP from triggering false `429`s, while unauthenticated routes fall back to client IP and `/api/payments/webhook` is explicitly exempt.
+
+---
+
+## 5. Deployed Render Topology (`scripts/render_start.sh`) vs. Production Docker/Caddy
+
+While Section 1 shows the target multi-container production deployment (`docker-compose.prod.yml` + `Caddyfile`), the live evaluation preview at `https://tomato-live-y4b4.onrender.com` runs on a **single free-tier (`0.1 CPU`) Render container** launched via `scripts/render_start.sh`:
+
+| Aspect | Target Production (`docker-compose.prod.yml`) | Live Render Free Preview (`scripts/render_start.sh`) |
+|---|---|---|
+| **Reverse proxy** | Caddy 2 HTTPS (`flush_interval -1`, preserves `X-Accel-Buffering: no`) | Render / Cloudflare edge proxy (`X-Accel-Buffering` stripped; SSE still streams chunks live) |
+| **API process** | 2 Uvicorn workers (`--workers 2`) | 1 Uvicorn worker |
+| **Celery worker & Beat** | Separate prefork `worker` + singleton `beat` containers | Combined `celery worker -B --pool=threads --concurrency=4` in same container |
+| **Redis isolation** | Logical DBs `0` (app) / `1` (broker) / `2` (results), `--maxmemory-policy noeviction` | Single shared `REDIS_URL` across app/broker/results; `task_ignore_result=True` & `task_track_started=False` minimize writes (`health.ping` opts back in) |
+| **PostgreSQL pool** | Default `DB_POOL_SIZE=10`, `DB_MAX_OVERFLOW=20` | `DB_POOL_SIZE=3`, `DB_MAX_OVERFLOW=2` with SSL (`ssl=require` / `sslmode=require`) |
+| **Startup** | Separate one-off `alembic upgrade head` & `seed_demo.py` | Runs `alembic upgrade head` and idempotent `seed_demo.py` automatically on boot |
+| **Dispatch retry** | Beat 5s sweeper (`dispatch.sweep_offers_and_unassigned`) + `.execution_options(populate_existing=True)` on `FOR UPDATE` queries | Same (no self-rescheduling retry loop) |

@@ -199,3 +199,93 @@ def test_dispatch_tasks_and_beat_sweeper_registered() -> None:
     assert sweep is not None
     assert sweep["task"] == "dispatch.sweep_offers_and_unassigned"
     assert sweep["schedule"] == 5.0
+
+
+def test_sanitize_json_value_handles_decimal_and_non_finite() -> None:
+    from app.core.errors import _sanitize_json_value
+
+    raw = {
+        "ctx": {"gt": Decimal("0")},
+        "items": [float("nan"), float("inf"), Decimal("12.34"), ("a", Decimal("1"))],
+    }
+    sanitized = _sanitize_json_value(raw)
+    assert sanitized["ctx"]["gt"] == "0"
+    assert sanitized["items"] == ["nan", "inf", "12.34", ["a", "1"]]
+
+
+async def test_webhook_unknown_order_returns_404_before_insert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from app.repositories import order_repository
+    from app.services.payment_service import process_payment_webhook
+
+    insert_called = False
+
+    async def _fake_get_order(_session: object, _order_id: uuid.UUID) -> None:
+        return None
+
+    async def _fake_insert(*_args: object, **_kwargs: object) -> bool:
+        nonlocal insert_called
+        insert_called = True
+        return True
+
+    monkeypatch.setattr(order_repository, "get_order_by_id_for_update", _fake_get_order)
+    monkeypatch.setattr(order_repository, "insert_webhook_event_if_new", _fake_insert)
+
+    settings = Settings(
+        _env_file=None,
+        payment_webhook_secret="unit_test_secret_value",
+        payment_webhook_tolerance_seconds=300,
+    )
+    body = json.dumps(
+        {
+            "id": "evt_missing_order",
+            "type": "payment.succeeded",
+            "data": {"order_id": str(uuid.uuid4()), "amount": 100.0},
+        }
+    ).encode("utf-8")
+    sig = _sign(body, "unit_test_secret_value", int(time.time()))
+
+    with pytest.raises(AppError) as exc:
+        await process_payment_webhook(
+            None,  # type: ignore[arg-type]
+            raw_body=body,
+            signature_header=sig,
+            settings=settings,
+        )
+    assert exc.value.status_code == 404
+    assert exc.value.code == "ORDER_NOT_FOUND"
+    assert insert_called is False
+
+
+def test_order_to_response_includes_batch_and_surge() -> None:
+    from datetime import UTC, datetime
+
+    from app.models.order import Order, OrderStatus, PaymentStatus
+    from app.services.order_service import order_to_response
+
+    batch_uuid = uuid.uuid4()
+    order = Order(
+        id=uuid.uuid4(),
+        customer_id=uuid.uuid4(),
+        restaurant_id=uuid.uuid4(),
+        rider_id=uuid.uuid4(),
+        status=OrderStatus.READY.value,
+        payment_status=PaymentStatus.SUCCEEDED.value,
+        total=Decimal("250.00"),
+        items=[],
+        pickup_lat=18.52,
+        pickup_lng=73.85,
+        dropoff_lat=18.53,
+        dropoff_lng=73.86,
+        idempotency_key="k1",
+        request_hash="h1",
+        batch_id=batch_uuid,
+        surge_multiplier=1.5,
+        placed_at=datetime.now(tz=UTC),
+    )
+    resp = order_to_response(order)
+    assert resp.batch_id == str(batch_uuid)
+    assert resp.surge_multiplier == 1.5

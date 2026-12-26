@@ -8,10 +8,10 @@ Built with **Python 3.12 · FastAPI · PostgreSQL 16 · SQLAlchemy 2.0 · Alembi
 
 | Resource | URL |
 |---|---|
-| **Live Base URL** | `https://<LIVE_BASE_URL>` *(paste deployed HTTPS domain after launch)* |
-| **Interactive API Docs (Swagger)** | `https://<LIVE_BASE_URL>/docs` |
-| **OpenAPI JSON** | `https://<LIVE_BASE_URL>/openapi.json` |
-| **Health / Readiness** | `https://<LIVE_BASE_URL>/health` · `https://<LIVE_BASE_URL>/ready` |
+| **Live Base URL** | `https://tomato-live-y4b4.onrender.com` |
+| **Interactive API Docs (Swagger)** | `https://tomato-live-y4b4.onrender.com/docs` |
+| **OpenAPI JSON** | `https://tomato-live-y4b4.onrender.com/openapi.json` |
+| **Health / Readiness** | `https://tomato-live-y4b4.onrender.com/health` · `https://tomato-live-y4b4.onrender.com/ready` |
 
 *(Local dev runs at `http://localhost:8000` and `http://localhost:8000/docs`.)*
 
@@ -74,7 +74,7 @@ uv run python scripts/simulate.py \
 # Full competition-scale run (300 orders / 100 riders over 120s)
 PAYMENT_WEBHOOK_SECRET=<your-webhook-secret> \
 uv run python scripts/simulate.py \
-  --base-url https://<LIVE_BASE_URL> \
+  --base-url https://tomato-live-y4b4.onrender.com \
   --orders 300 --riders 100 --restaurants 20 --customers 100 \
   --duration-seconds 120
 ```
@@ -277,6 +277,8 @@ Verified live against local Docker Compose (full competition-scale **300 orders 
 - **Result:** **`PASS`**
 
 *(Local smoke test — 50 orders / 25 riders over 20s: `50/50` delivered, p50 `0.61s`, p95 `1.047s`, max `1.078s`, `0` violations.)*
+
+> **Live Render Hosting Note:** `https://tomato-live-y4b4.onrender.com` runs on a free `0.1 CPU` single-container plan (`scripts/render_start.sh` running 1 Uvicorn worker + Celery `worker -B --pool=threads --concurrency=4` with a shared `REDIS_URL`). Light/functional evaluation flows (auth, state machine, parallel idempotency, 60s offline detection, 30s offer timeout reassignment, live SSE with falling ETA, Groq tool-calling AI support + fallback, surge `2.0x`, and `429` rate limiting) pass live; the full 300-order / 100-rider burst above requires dedicated CPU and Redis (use `docker-compose.prod.yml` + `Caddyfile` on a ≥1–2 vCPU host).
 
 ---
 

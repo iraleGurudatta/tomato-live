@@ -136,6 +136,16 @@ async def process_payment_webhook(
 
     amount_dec = _quantize_money(payload.data.amount)
 
+    # Lock & verify order existence BEFORE inserting webhook event (avoids FK Violation -> 500)
+    # and keeps global lock order consistent (orders -> riders -> dispatch_offers).
+    order = await order_repository.get_order_by_id_for_update(session, payload.data.order_id)
+    if order is None:
+        raise AppError(
+            "Order referenced by payment webhook was not found.",
+            code="ORDER_NOT_FOUND",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
     inserted = await order_repository.insert_webhook_event_if_new(
         session,
         event_id=payload.id,
@@ -150,16 +160,6 @@ async def process_payment_webhook(
             status="already_processed",
             event_id=payload.id,
             order_id=str(payload.data.order_id),
-        )
-
-    order = await order_repository.get_order_by_id_for_update(session, payload.data.order_id)
-    if order is None:
-        # Roll back event claim so a retried delivery isn't permanently swallowed.
-        await session.rollback()
-        raise AppError(
-            "Order referenced by payment webhook was not found.",
-            code="ORDER_NOT_FOUND",
-            status_code=status.HTTP_404_NOT_FOUND,
         )
 
     current_status = OrderStatus(order.status)

@@ -2,6 +2,7 @@
 
 import logging
 import math
+from decimal import Decimal
 from typing import Any
 
 from fastapi import FastAPI, Request, status
@@ -42,14 +43,18 @@ class DependencyUnavailableError(AppError):
 
 
 def _sanitize_json_value(value: Any) -> Any:
-    """Ensure non-finite floats (NaN/Infinity) never crash JSON error responses."""
-    if isinstance(value, float) and not math.isfinite(value):
+    """Ensure non-JSON-native values (Decimal, NaN/Inf, exceptions) never crash error responses."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, dict):
-        return {k: _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, list):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
         return [_sanitize_json_value(item) for item in value]
-    return value
+    return str(value)
 
 
 def _error_payload(

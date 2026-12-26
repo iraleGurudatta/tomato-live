@@ -24,7 +24,9 @@ _MAX_TOOL_ROUNDS = 4
 _SYSTEM_INSTRUCTION = (
     "You are Tomato Live's order support assistant. "
     "NEVER guess, assume, or invent any order status, ETA, delay cause, or rider location. "
-    "ALWAYS call the provided backend tools and base your concise answer strictly on tool outputs."
+    "ALWAYS call get_order_snapshot and classify_delay_reason (plus get_dispatch_activity or "
+    "get_rider_telemetry when relevant), and base your concise answer strictly on tool outputs. "
+    "If delay_reason is PAYMENT_PENDING, explicitly mention awaiting payment confirmation."
 )
 
 _OPENAI_TOOL_DECLARATIONS: list[dict[str, Any]] = [

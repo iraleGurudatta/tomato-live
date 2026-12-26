@@ -51,6 +51,8 @@ def order_to_response(order: Order) -> OrderResponse:
         delivered_at=order.delivered_at,
         cancelled_at=order.cancelled_at,
         cancel_reason=order.cancel_reason,
+        batch_id=str(order.batch_id) if order.batch_id is not None else None,
+        surge_multiplier=float(order.surge_multiplier),
     )
 
 
