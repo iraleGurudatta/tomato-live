@@ -16,7 +16,7 @@ flowchart LR
     Redis[("Redis 7 (noeviction)<br/>GEO · Heartbeats · Locks<br/>Pub/Sub · Rate Limits · Broker")]
     Worker["Celery Worker (prefork)<br/>Dispatch · Timeouts · Pruning"]
     Beat["Celery Beat (singleton)<br/>5s Sweeper · 30s GEO Prune"]
-    LLM["Gemini API (optional)<br/>Tool-Calling w/ Fallback"]
+    LLM["Groq API (optional)<br/>Open-Weights Tool-Calling w/ Fallback"]
 
     Clients -->|HTTPS / SSE| Caddy
     Caddy -->|HTTP / unbuffered SSE| API
@@ -134,5 +134,5 @@ Neither path can assign an expired offer, drop the order, or issue two active of
 - **Zero DB pool starvation during SSE:** `GET /api/orders/{id}/track` opens a short-lived `async_session_scope()` only for the initial snapshot and state-change refreshes — never holding a SQLAlchemy connection open for the lifetime of the stream.
 - **Dual SQLAlchemy engines (`asyncpg` + `psycopg` v3):** Keeps FastAPI/SSE non-blocking while preventing asyncio event-loop issues inside preforked Celery workers.
 - **Modular monolith with separate worker & beat containers:** Keeps ACID transactions simple for dispatch/batching/webhooks while scaling worker concurrency independently of HTTP traffic and keeping Beat strictly singleton.
-- **Deterministic tool-execution fallback for AI Support:** `POST /api/support/ask` invokes Gemini function calling when `LLM_API_KEY` is present, always populates structured `order_status`/`delay_reason`/`eta_minutes` directly from authoritative DB/Redis tools, and synthesizes a strictly grounded fallback answer on empty key, `429`, or timeout.
+- **Deterministic tool-execution fallback for AI Support:** `POST /api/support/ask` invokes Groq OpenAI-compatible function calling (default `llama-3.3-70b-versatile`) when `LLM_API_KEY` is present, always populates structured `order_status`/`delay_reason`/`eta_minutes` directly from authoritative DB/Redis tools, and synthesizes a strictly grounded fallback answer on empty key, `429`, or timeout.
 - **Per-JWT-actor rate limiting:** Keying Redis Lua sliding-window buckets by verified JWT `sub` prevents an automated evaluator running 100 riders from one server IP from triggering false `429`s, while unauthenticated routes fall back to client IP and `/api/payments/webhook` is explicitly exempt.

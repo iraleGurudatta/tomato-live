@@ -16,7 +16,7 @@
 | `GET` | `/api/orders/{id}/track` | IMPLEMENTED (Stage 6, SSE + Redis Pub/Sub + dynamic ETA) |
 | `GET` | `/api/riders/{id}/offers` | IMPLEMENTED (Stage 5, exact `{"offers": [{"offer_id", "order_id"}]}`) |
 | `POST` | `/api/payments/webhook` | IMPLEMENTED (Stage 3, HMAC-SHA256 + idempotency) |
-| `POST` | `/api/support/ask` | IMPLEMENTED (Stage 6, tool-grounded Gemini + deterministic fallback) |
+| `POST` | `/api/support/ask` | IMPLEMENTED (Stage 6, tool-grounded Groq + deterministic fallback) |
 | `POST` | `/api/eval/actors` | IMPLEMENTED (Stage 2, gated by `ENABLE_EVAL_ENDPOINTS`) |
 | `GET` | `/docs` | IMPLEMENTED (Foundation) |
 

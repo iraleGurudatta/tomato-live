@@ -1,4 +1,4 @@
-"""Unit tests for Stage 6 ETA math, delay classification, and AI support Gemini loop."""
+"""Unit tests for Stage 6 ETA math, delay classification, and AI support Groq loop."""
 
 import math
 import uuid
@@ -250,7 +250,7 @@ def test_classify_delay_reason_all_10_cases() -> None:
     )
 
 
-async def test_gemini_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_groq_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     order_id = uuid.uuid4()
     customer = Actor(
         id=uuid.uuid4(),
@@ -286,8 +286,9 @@ async def test_gemini_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(support_tools, "get_dispatch_activity", _fake_disp)
     monkeypatch.setattr(support_tools, "get_rider_telemetry", _fake_tel)
 
-    # Case 1: Gemini requests a tool call, then returns final grounded text
+    # Case 1: Groq requests a tool call, then returns final grounded text
     call_count = 0
+    captured_requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
 
     class _FakeSuccessClient:
         def __init__(self, **_kwargs: Any) -> None:
@@ -299,46 +300,57 @@ async def test_gemini_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch
         async def __aexit__(self, *_args: Any) -> None:
             return None
 
-        async def post(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
+        async def post(
+            self,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, Any],
+        ) -> httpx.Response:
             nonlocal call_count
             call_count += 1
+            captured_requests.append((url, headers, json))
             body: dict[str, Any]
             if call_count == 1:
                 body = {
-                    "candidates": [
+                    "choices": [
                         {
-                            "content": {
-                                "parts": [
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
                                     {
-                                        "functionCall": {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
                                             "name": "get_order_snapshot",
-                                            "args": {"order_id": str(order_id)},
-                                        }
+                                            "arguments": f'{{"order_id": "{order_id}"}}',
+                                        },
                                     }
-                                ]
+                                ],
                             }
                         }
                     ]
                 }
             else:
                 body = {
-                    "candidates": [
+                    "choices": [
                         {
-                            "content": {
-                                "parts": [
-                                    {"text": "Your order is READY and awaiting a nearby rider."}
-                                ]
+                            "message": {
+                                "role": "assistant",
+                                "content": "Your order is READY and awaiting a nearby rider.",
                             }
                         }
                     ]
                 }
-            return httpx.Response(200, json=body, request=httpx.Request("POST", "https://x"))
+            return httpx.Response(200, json=body, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeSuccessClient)
     settings_with_key = Settings(
         _env_file=None,
-        llm_provider="gemini",
+        llm_provider="groq",
         llm_api_key="fake_key_for_unit_test",
+        llm_model="llama-3.3-70b-versatile",
     )
     resp = await support_agent.answer_support_question(
         None,  # type: ignore[arg-type]
@@ -353,8 +365,13 @@ async def test_gemini_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch
     assert resp.eta_minutes == 10.0
     assert resp.answer == "Your order is READY and awaiting a nearby rider."
     assert any(t.tool == "get_order_snapshot" for t in resp.tool_calls)
+    assert captured_requests[0][0] == "https://api.groq.com/openai/v1/chat/completions"
+    assert captured_requests[0][1]["Authorization"] == "Bearer fake_key_for_unit_test"
+    assert captured_requests[0][2]["model"] == "llama-3.3-70b-versatile"
+    assert captured_requests[1][2]["messages"][-1]["role"] == "tool"
+    assert captured_requests[1][2]["messages"][-1]["tool_call_id"] == "call_1"
 
-    # Case 2: Gemini returns 429 -> zero-crash deterministic grounded fallback
+    # Case 2: Groq returns 429 -> zero-crash deterministic grounded fallback
     class _Fake429Client:
         def __init__(self, **_kwargs: Any) -> None:
             pass
@@ -365,9 +382,9 @@ async def test_gemini_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch
         async def __aexit__(self, *_args: Any) -> None:
             return None
 
-        async def post(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
+        async def post(self, url: str, **_kwargs: Any) -> httpx.Response:
             return httpx.Response(
-                429, json={"error": "rate_limited"}, request=httpx.Request("POST", "https://x")
+                429, json={"error": "rate_limited"}, request=httpx.Request("POST", url)
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", _Fake429Client)
@@ -384,3 +401,62 @@ async def test_gemini_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch
     assert "READY" in fallback.answer
     assert "10.0 minutes" in fallback.answer
     assert len(fallback.tool_calls) == 4
+
+    # Case 3: Malformed JSON tool arguments do not crash the loop
+    bad_args_count = 0
+
+    class _FakeBadArgsClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeBadArgsClient":
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **_kwargs: Any) -> httpx.Response:
+            nonlocal bad_args_count
+            bad_args_count += 1
+            if bad_args_count == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_bad",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "get_order_snapshot",
+                                                "arguments": "{not-valid-json",
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "Grounded ok."}}]},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeBadArgsClient)
+    bad_args_resp = await support_agent.answer_support_question(
+        None,  # type: ignore[arg-type]
+        None,
+        actor=customer,
+        order_id=order_id,
+        question="Status?",
+        settings=settings_with_key,
+    )
+    assert bad_args_resp.answer == "Grounded ok."
+    assert bad_args_resp.tool_calls[0].arguments == {}

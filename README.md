@@ -127,9 +127,9 @@ Production hardening built into `docker-compose.prod.yml` and `Caddyfile`:
 | `OFFER_EXPIRY_SECONDS` | `30` | Dispatch offer expiration window |
 | `DISPATCH_INITIAL_RADIUS_KM` | `5.0` | Initial Redis `GEOSEARCH` radius |
 | `DISPATCH_MAX_RADIUS_KM` | `20.0` | Maximum expanded `GEOSEARCH` radius |
-| `LLM_PROVIDER` | `gemini` | AI Support provider |
-| `LLM_API_KEY` | `<your-gemini-api-key>` *(empty = fallback)* | Optional Gemini API key |
-| `LLM_MODEL` | `gemini-2.5-flash` | Gemini model name |
+| `LLM_PROVIDER` | `groq` | AI Support provider (OpenAI-compatible) |
+| `LLM_API_KEY` | `<your-groq-api-key>` *(empty = fallback)* | Optional Groq API key |
+| `LLM_MODEL` | `llama-3.3-70b-versatile` | Groq open-weights model name |
 | `LLM_TIMEOUT_SECONDS` | `8.0` | LLM request timeout before deterministic fallback |
 | `RATE_LIMIT_ENABLED` | `true` | Enable Redis Lua sliding-window limiter |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding window duration |
@@ -291,7 +291,7 @@ AI coding assistance (Google Antigravity / Gemini) was used incrementally across
 | **Stage 3** | Order state machine, idempotency hash, raw-body HMAC webhook | Live concurrency test caught async SQLAlchemy `MissingGreenlet` when accessing `customer.id` after `session.rollback()` — fixed by capturing `customer_id` before the transaction |
 | **Stage 4** | Redis GEO pipeline, Pub/Sub, Celery Beat `ZSCAN` pruning | Caught `get_redis()` invoked before RBAC check, `memoryview[int]` runtime subscript (`TYPE_CHECKING` fix), `NaN` JSON serialization crash on `422`, and host env vars leaking into Docker Compose |
 | **Stage 5** | Dispatch engine, partial unique indexes, strict lock ordering, G1 race tests | Enforced `orders -> riders -> dispatch_offers` lock order + `FOR UPDATE SKIP LOCKED` + partial unique indexes; verified 10x double-accept, capacity race, timeout race, and 10-rider/25-order burst live |
-| **Stage 6** | Haversine ETA, SSE streaming, Gemini tool-calling agent + fallback | Promoted `httpx` to runtime `dependencies` for `--no-dev` Docker; introduced `async_session_scope()` so long-lived SSE streams never hold DB pool connections |
+| **Stage 6** | Haversine ETA, SSE streaming, Groq tool-calling agent + fallback | Promoted `httpx` to runtime `dependencies` for `--no-dev` Docker; introduced `async_session_scope()` so long-lived SSE streams never hold DB pool connections |
 | **Stage 7** | Redis Lua rate limiter, surge grid, 2-order batching, `scripts/simulate.py` | Keyed rate limiter by verified JWT `sub` so 100 eval riders behind one IP don't collide; fixed simulator drain race (`submission_done_event`) caught by 50-order smoke run |
 | **Stage 8** | `Caddyfile`, `docker-compose.prod.yml`, `seed_demo.py`, docs & secret audit | Removed literal webhook test token string from `docs/API_CONTRACT.md` so secret scanners pass cleanly |
 

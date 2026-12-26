@@ -1,5 +1,6 @@
-"""Tool-grounded Gemini AI Support agent with deterministic zero-crash fallback."""
+"""Tool-grounded Groq AI Support agent with deterministic zero-crash fallback."""
 
+import json
 import logging
 import uuid
 from typing import Any
@@ -18,48 +19,63 @@ from app.services import support_tools
 
 logger = logging.getLogger(__name__)
 
+_GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 _MAX_TOOL_ROUNDS = 4
-_GEMINI_SYSTEM_INSTRUCTION = (
+_SYSTEM_INSTRUCTION = (
     "You are Tomato Live's order support assistant. "
     "NEVER guess, assume, or invent any order status, ETA, delay cause, or rider location. "
     "ALWAYS call the provided backend tools and base your concise answer strictly on tool outputs."
 )
 
-_GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+_OPENAI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
-        "name": "get_order_snapshot",
-        "description": "Retrieve authoritative database order status, timestamps, and history.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {"order_id": {"type": "STRING"}},
-            "required": ["order_id"],
+        "type": "function",
+        "function": {
+            "name": "get_order_snapshot",
+            "description": "Retrieve authoritative database order status, timestamps, and history.",
+            "parameters": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
         },
     },
     {
-        "name": "get_dispatch_activity",
-        "description": "Retrieve dispatch offer counts (total, expired, declined, active pending).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {"order_id": {"type": "STRING"}},
-            "required": ["order_id"],
+        "type": "function",
+        "function": {
+            "name": "get_dispatch_activity",
+            "description": (
+                "Retrieve dispatch offer counts (total, expired, declined, active pending)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
         },
     },
     {
-        "name": "get_rider_telemetry",
-        "description": "Retrieve assigned rider online status, coordinates, and dynamic ETA.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {"order_id": {"type": "STRING"}},
-            "required": ["order_id"],
+        "type": "function",
+        "function": {
+            "name": "get_rider_telemetry",
+            "description": "Retrieve assigned rider online status, coordinates, and dynamic ETA.",
+            "parameters": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
         },
     },
     {
-        "name": "classify_delay_reason",
-        "description": "Classify the operational delay reason from live evidence.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {"order_id": {"type": "STRING"}},
-            "required": ["order_id"],
+        "type": "function",
+        "function": {
+            "name": "classify_delay_reason",
+            "description": "Classify the operational delay reason from live evidence.",
+            "parameters": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+                "required": ["order_id"],
+            },
         },
     },
 ]
@@ -150,7 +166,20 @@ def synthesize_grounded_answer(
     )
 
 
-async def _run_gemini_tool_loop(
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+async def _run_groq_tool_loop(
     *,
     question: str,
     order_id: str,
@@ -158,53 +187,57 @@ async def _run_gemini_tool_loop(
     executed_traces: list[SupportToolCallTrace],
     settings: Settings,
 ) -> str | None:
-    """Invoke Gemini GenerateContent API with function calling (max 4 rounds)."""
+    """Invoke Groq OpenAI-compatible Chat Completions API with tool calling (max 4 rounds)."""
     api_key = settings.llm_api_key.get_secret_value().strip()
-    if not api_key or settings.llm_provider.lower() != "gemini":
+    if not api_key or settings.llm_provider.lower() != "groq":
         return None
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.llm_model}:generateContent"
-    )
-    contents: list[dict[str, Any]] = [
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _SYSTEM_INSTRUCTION},
         {
             "role": "user",
-            "parts": [{"text": f"Order ID: {order_id}\nCustomer question: {question}"}],
-        }
+            "content": f"Order ID: {order_id}\nCustomer question: {question}",
+        },
     ]
-    body_base: dict[str, Any] = {
-        "systemInstruction": {"parts": [{"text": _GEMINI_SYSTEM_INSTRUCTION}]},
-        "tools": [{"functionDeclarations": _GEMINI_TOOL_DECLARATIONS}],
-    }
 
     async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
         for _ in range(_MAX_TOOL_ROUNDS):
+            payload: dict[str, Any] = {
+                "model": settings.llm_model,
+                "messages": messages,
+                "tools": _OPENAI_TOOL_DECLARATIONS,
+                "tool_choice": "auto",
+            }
             resp = await client.post(
-                url,
-                params={"key": api_key},
-                json={**body_base, "contents": contents},
+                _GROQ_CHAT_COMPLETIONS_URL,
+                headers=headers,
+                json=payload,
             )
             resp.raise_for_status()
             data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
+            choices = data.get("choices") or []
+            if not choices:
                 return None
 
-            content = candidates[0].get("content") or {}
-            parts = content.get("parts") or []
-            function_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            message = choices[0].get("message") or {}
+            tool_calls = message.get("tool_calls") or []
 
-            if not function_calls:
-                text_parts = [str(p["text"]).strip() for p in parts if "text" in p]
-                combined = " ".join(tp for tp in text_parts if tp)
-                return combined or None
+            if not tool_calls:
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+                return None
 
-            contents.append({"role": "model", "parts": parts})
-            response_parts: list[dict[str, Any]] = []
-            for call in function_calls:
-                tool_name = str(call.get("name", ""))
-                tool_args = dict(call.get("args") or {})
+            messages.append(message)
+            for call in tool_calls:
+                fn = call.get("function") or {}
+                tool_name = str(fn.get("name", ""))
+                tool_args = _parse_tool_args(fn.get("arguments"))
+                tool_call_id = str(call.get("id", ""))
                 result = tool_outputs.get(tool_name)
                 if result is None:
                     result = {"error": f"Unknown tool: {tool_name}"}
@@ -225,15 +258,13 @@ async def _run_gemini_tool_loop(
                             result_summary=f"executed for {order_id}",
                         )
                     )
-                response_parts.append(
+                messages.append(
                     {
-                        "functionResponse": {
-                            "name": tool_name,
-                            "response": {"result": result},
-                        }
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": json.dumps(result),
                     }
                 )
-            contents.append({"role": "user", "parts": response_parts})
 
     return None
 
@@ -247,7 +278,7 @@ async def answer_support_question(
     question: str,
     settings: Settings,
 ) -> SupportAskResponse:
-    """Gather authoritative live tool data, optionally invoke Gemini, and return grounded JSON."""
+    """Gather authoritative live tool data, optionally invoke Groq, and return grounded JSON."""
     order_snapshot = await support_tools.get_order_snapshot(session, order_id)
     if order_snapshot is None:
         raise AppError(
@@ -278,7 +309,7 @@ async def answer_support_question(
 
     if settings.llm_api_key.get_secret_value().strip():
         try:
-            answer = await _run_gemini_tool_loop(
+            answer = await _run_groq_tool_loop(
                 question=question,
                 order_id=order_id_str,
                 tool_outputs=tool_outputs,

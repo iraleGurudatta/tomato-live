@@ -75,13 +75,13 @@ class Settings(BaseSettings):
     dispatch_initial_radius_km: float = Field(default=5.0, gt=0)
     dispatch_max_radius_km: float = Field(default=20.0, gt=0)
 
-    # Optional LLM configuration for AI Support (never hardcode API keys)
-    llm_provider: str = "gemini"
+    # Optional LLM configuration for AI Support (Groq OpenAI-compatible API; never hardcode keys)
+    llm_provider: str = "groq"
     llm_api_key: SecretStr = Field(
         default=SecretStr(""),
         description="Optional LLM API key; empty falls back to deterministic grounded synthesis.",
     )
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "llama-3.3-70b-versatile"
     llm_timeout_seconds: float = Field(default=8.0, gt=0)
 
     # Bonus Stage 7: Redis atomic sliding-window rate limiting
