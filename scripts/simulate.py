@@ -65,6 +65,7 @@ class SimStats:
     support_spot_checks_ok: int = 0
     http_429: int = 0
     http_5xx: int = 0
+    request_errors: int = 0
     peak_surge_seen: float = 1.0
     assignment_latencies_s: list[float] = field(default_factory=list)
     order_ids: list[str] = field(default_factory=list)
@@ -90,6 +91,7 @@ async def _rider_worker(
     submission_done_event: asyncio.Event,
     all_delivered_event: asyncio.Event,
     total_expected_orders: int,
+    poll_interval_s: float,
 ) -> None:
     rider_id: str = rider["id"]
     headers = {"Authorization": f"Bearer {rider['token']}"}
@@ -100,7 +102,7 @@ async def _rider_worker(
     active_deliveries: dict[str, OrderTracker] = {}
     last_ping = 0.0
 
-    while not stop_event.is_set() or active_deliveries:
+    while not stop_event.is_set():
         now_mono = time.monotonic()
 
         # Move slightly toward current active target and ping every ~5s
@@ -117,7 +119,7 @@ async def _rider_worker(
                 )
                 _track_http_status(stats, ping_resp.status_code)
             except httpx.HTTPError:
-                pass
+                stats.request_errors += 1
             last_ping = now_mono
 
         # Poll and accept offers
@@ -146,7 +148,7 @@ async def _rider_worker(
                             if rc is not None:
                                 cur_lat, cur_lng = rc
         except httpx.HTTPError:
-            pass
+            stats.request_errors += 1
 
         # Progress active orders: READY -> PICKED_UP -> DELIVERED
         completed_ids: list[str] = []
@@ -176,11 +178,13 @@ async def _rider_worker(
                         ):
                             all_delivered_event.set()
             except httpx.HTTPError:
-                pass
+                stats.request_errors += 1
         for oid in completed_ids:
             active_deliveries.pop(oid, None)
 
-        await asyncio.sleep(0.8 + rng.uniform(0.0, 0.4))
+        sleep_s = poll_interval_s + rng.uniform(0.0, max(0.1, poll_interval_s * 0.4))
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=sleep_s)
 
 
 async def _spot_check_sse(
@@ -322,180 +326,206 @@ async def run_simulation(args: argparse.Namespace) -> int:
         return 2
 
     limits = httpx.Limits(max_connections=250, max_keepalive_connections=120)
-    async with httpx.AsyncClient(base_url=args.base_url, timeout=20.0, limits=limits) as client:
-        print(
-            f"Spawning actors: riders={args.riders}, restaurants={args.restaurants}, "
-            f"customers={args.customers}, capacity={args.rider_capacity}"
-        )
-        spawn = await client.post(
-            "/api/eval/actors",
-            json={
-                "riders": args.riders,
-                "restaurants": args.restaurants,
-                "customers": args.customers,
-                "near": {"lat": base_lat, "lng": base_lng},
-                "rider_capacity": args.rider_capacity,
-            },
-        )
-        spawn.raise_for_status()
-        actors = spawn.json()
-        riders: list[dict[str, Any]] = actors["riders"]
-        restaurants: list[dict[str, Any]] = actors["restaurants"]
-        customers: list[dict[str, Any]] = actors["customers"]
-        stats.rider_ids = [r["id"] for r in riders]
-
-        restaurant_coords = {
-            r["id"]: (base_lat + (i * 0.0002), base_lng + (i * 0.0002))
-            for i, r in enumerate(restaurants)
-        }
-
-        order_map: dict[str, OrderTracker] = {}
-        stop_event = asyncio.Event()
-        submission_done_event = asyncio.Event()
-        all_delivered_event = asyncio.Event()
-
-        # Start rider polling + location + delivery loops
-        rider_tasks = [
-            asyncio.create_task(
-                _rider_worker(
-                    client,
-                    rider,
-                    stats,
-                    order_map,
-                    restaurant_coords,
-                    base_lat,
-                    base_lng,
-                    stop_event,
-                    submission_done_event,
-                    all_delivered_event,
-                    args.orders,
-                )
+    shutdown_timed_out = False
+    rider_tasks: list[asyncio.Task[None]] = []
+    order_tasks: list[asyncio.Task[None]] = []
+    try:
+        async with httpx.AsyncClient(
+            base_url=args.base_url,
+            timeout=args.http_timeout,
+            limits=limits,
+        ) as client:
+            print(
+                f"Spawning actors: riders={args.riders}, restaurants={args.restaurants}, "
+                f"customers={args.customers}, capacity={args.rider_capacity}"
             )
-            for rider in riders
-        ]
-        # Give riders a moment to publish initial GPS pings
-        await asyncio.sleep(1.5)
+            spawn = await client.post(
+                "/api/eval/actors",
+                json={
+                    "riders": args.riders,
+                    "restaurants": args.restaurants,
+                    "customers": args.customers,
+                    "near": {"lat": base_lat, "lng": base_lng},
+                    "rider_capacity": args.rider_capacity,
+                },
+            )
+            spawn.raise_for_status()
+            actors = spawn.json()
+            riders: list[dict[str, Any]] = actors["riders"]
+            restaurants: list[dict[str, Any]] = actors["restaurants"]
+            customers: list[dict[str, Any]] = actors["customers"]
+            stats.rider_ids = [r["id"] for r in riders]
 
-        rng = random.Random(2026)
-        interval = args.duration_seconds / max(args.orders, 1)
-        spot_checked = 0
-
-        async def _submit_one_order(idx: int) -> None:
-            nonlocal spot_checked
-            cust = customers[idx % len(customers)]
-            rest = restaurants[idx % len(restaurants)]
-            cust_headers = {"Authorization": f"Bearer {cust['token']}"}
-            rest_headers = {"Authorization": f"Bearer {rest['token']}"}
-            idem_key = f"sim-{uuid.uuid4().hex}"
-            drop_lat = base_lat + rng.uniform(-0.015, 0.015)
-            drop_lng = base_lng + rng.uniform(-0.015, 0.015)
-            total = 250.0
-            payload = {
-                "restaurant_id": rest["id"],
-                "dropoff_lat": round(drop_lat, 6),
-                "dropoff_lng": round(drop_lng, 6),
-                "total": total,
+            restaurant_coords = {
+                r["id"]: (base_lat + (i * 0.0002), base_lng + (i * 0.0002))
+                for i, r in enumerate(restaurants)
             }
 
-            try:
-                resp = await client.post(
-                    "/api/orders",
-                    json=payload,
-                    headers={**cust_headers, "Idempotency-Key": idem_key},
-                )
-                _track_http_status(stats, resp.status_code)
-                if resp.status_code not in (200, 201):
-                    stats.orders_failed += 1
-                    return
-                order_id: str = resp.json()["id"]
-                stats.orders_created += 1
-                stats.order_ids.append(order_id)
+            order_map: dict[str, OrderTracker] = {}
+            stop_event = asyncio.Event()
+            submission_done_event = asyncio.Event()
+            all_delivered_event = asyncio.Event()
 
-                # Intentionally send duplicate idempotency retry on first 3 orders
-                if idx < 3:
-                    retry = await client.post(
+            # Start rider polling + location + delivery loops
+            rider_tasks = [
+                asyncio.create_task(
+                    _rider_worker(
+                        client,
+                        rider,
+                        stats,
+                        order_map,
+                        restaurant_coords,
+                        base_lat,
+                        base_lng,
+                        stop_event,
+                        submission_done_event,
+                        all_delivered_event,
+                        args.orders,
+                        args.poll_interval,
+                    )
+                )
+                for rider in riders
+            ]
+            # Give riders a moment to publish initial GPS pings
+            await asyncio.sleep(1.5)
+
+            rng = random.Random(2026)
+            interval = args.duration_seconds / max(args.orders, 1)
+            spot_checked = 0
+
+            async def _submit_one_order(idx: int) -> None:
+                nonlocal spot_checked
+                cust = customers[idx % len(customers)]
+                rest = restaurants[idx % len(restaurants)]
+                cust_headers = {"Authorization": f"Bearer {cust['token']}"}
+                rest_headers = {"Authorization": f"Bearer {rest['token']}"}
+                idem_key = f"sim-{uuid.uuid4().hex}"
+                drop_lat = base_lat + rng.uniform(-0.015, 0.015)
+                drop_lng = base_lng + rng.uniform(-0.015, 0.015)
+                total = 250.0
+                payload = {
+                    "restaurant_id": rest["id"],
+                    "dropoff_lat": round(drop_lat, 6),
+                    "dropoff_lng": round(drop_lng, 6),
+                    "total": total,
+                }
+
+                try:
+                    resp = await client.post(
                         "/api/orders",
                         json=payload,
                         headers={**cust_headers, "Idempotency-Key": idem_key},
                     )
-                    _track_http_status(stats, retry.status_code)
-                    if retry.status_code in (200, 201) and retry.json().get("id") == order_id:
-                        stats.idempotent_retries_matched += 1
+                    _track_http_status(stats, resp.status_code)
+                    if resp.status_code not in (200, 201):
+                        stats.orders_failed += 1
+                        return
+                    order_id: str = resp.json()["id"]
+                    stats.orders_created += 1
+                    stats.order_ids.append(order_id)
 
-                raw_body = json.dumps(
-                    {
-                        "id": f"evt_sim_{uuid.uuid4().hex}",
-                        "type": "payment.succeeded",
-                        "data": {"order_id": order_id, "amount": total},
-                    }
-                ).encode("utf-8")
-                hook = await client.post(
-                    "/api/payments/webhook",
-                    content=raw_body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-Signature": _sign_webhook(raw_body, webhook_secret),
-                    },
-                )
-                _track_http_status(stats, hook.status_code)
-                if hook.status_code != 200:
-                    stats.orders_failed += 1
-                    return
-                stats.orders_accepted += 1
+                    # Intentionally send duplicate idempotency retry on first 3 orders
+                    if idx < 3:
+                        retry = await client.post(
+                            "/api/orders",
+                            json=payload,
+                            headers={**cust_headers, "Idempotency-Key": idem_key},
+                        )
+                        _track_http_status(stats, retry.status_code)
+                        if retry.status_code in (200, 201) and retry.json().get("id") == order_id:
+                            stats.idempotent_retries_matched += 1
 
-                rdy = await client.post(
-                    f"/api/orders/{order_id}/status",
-                    json={"status": "READY"},
-                    headers=rest_headers,
-                )
-                _track_http_status(stats, rdy.status_code)
-                if rdy.status_code != 200:
-                    stats.orders_failed += 1
-                    return
-                stats.orders_ready += 1
-                order_map[order_id] = OrderTracker(
-                    order_id=order_id,
-                    restaurant_id=rest["id"],
-                    dropoff_lat=drop_lat,
-                    dropoff_lng=drop_lng,
-                    ready_at_mono=time.monotonic(),
-                )
-
-                if spot_checked < 5:
-                    spot_checked += 1
-                    await _spot_check_sse(client, order_id, cust["token"], stats)
-                    await _spot_check_support(client, order_id, cust["token"], stats)
-            except httpx.HTTPError:
-                stats.orders_failed += 1
-
-        print(f"Submitting {args.orders} orders over {args.duration_seconds}s...")
-        order_tasks: list[asyncio.Task[None]] = []
-        for idx in range(args.orders):
-            order_tasks.append(asyncio.create_task(_submit_one_order(idx)))
-            if idx % 10 == 0:
-                try:
-                    surge_resp = await client.get(
-                        "/api/dispatch/surge",
-                        params={"lat": base_lat, "lng": base_lng},
-                        headers={"Authorization": f"Bearer {customers[0]['token']}"},
+                    raw_body = json.dumps(
+                        {
+                            "id": f"evt_sim_{uuid.uuid4().hex}",
+                            "type": "payment.succeeded",
+                            "data": {"order_id": order_id, "amount": total},
+                        }
+                    ).encode("utf-8")
+                    hook = await client.post(
+                        "/api/payments/webhook",
+                        content=raw_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Signature": _sign_webhook(raw_body, webhook_secret),
+                        },
                     )
-                    if surge_resp.status_code == 200:
-                        mult = float(surge_resp.json().get("surge_multiplier", 1.0))
-                        stats.peak_surge_seen = max(stats.peak_surge_seen, mult)
+                    _track_http_status(stats, hook.status_code)
+                    if hook.status_code != 200:
+                        stats.orders_failed += 1
+                        return
+                    stats.orders_accepted += 1
+
+                    rdy = await client.post(
+                        f"/api/orders/{order_id}/status",
+                        json={"status": "READY"},
+                        headers=rest_headers,
+                    )
+                    _track_http_status(stats, rdy.status_code)
+                    if rdy.status_code != 200:
+                        stats.orders_failed += 1
+                        return
+                    stats.orders_ready += 1
+                    order_map[order_id] = OrderTracker(
+                        order_id=order_id,
+                        restaurant_id=rest["id"],
+                        dropoff_lat=drop_lat,
+                        dropoff_lng=drop_lng,
+                        ready_at_mono=time.monotonic(),
+                    )
+
+                    if spot_checked < 5:
+                        spot_checked += 1
+                        await _spot_check_sse(client, order_id, cust["token"], stats)
+                        await _spot_check_support(client, order_id, cust["token"], stats)
                 except httpx.HTTPError:
-                    pass
-            await asyncio.sleep(interval)
+                    stats.request_errors += 1
+                    stats.orders_failed += 1
 
-        await asyncio.gather(*order_tasks)
-        submission_done_event.set()
+            print(f"Submitting {args.orders} orders over {args.duration_seconds}s...")
+            for idx in range(args.orders):
+                order_tasks.append(asyncio.create_task(_submit_one_order(idx)))
+                if idx % 10 == 0:
+                    try:
+                        surge_resp = await client.get(
+                            "/api/dispatch/surge",
+                            params={"lat": base_lat, "lng": base_lng},
+                            headers={"Authorization": f"Bearer {customers[0]['token']}"},
+                        )
+                        if surge_resp.status_code == 200:
+                            mult = float(surge_resp.json().get("surge_multiplier", 1.0))
+                            stats.peak_surge_seen = max(stats.peak_surge_seen, mult)
+                    except httpx.HTTPError:
+                        stats.request_errors += 1
+                await asyncio.sleep(interval)
 
-        # Drain active orders via event notification
-        if stats.orders_delivered < stats.orders_ready:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(all_delivered_event.wait(), timeout=args.drain_seconds)
+            await asyncio.gather(*order_tasks)
+            submission_done_event.set()
 
-        stop_event.set()
-        await asyncio.wait_for(asyncio.gather(*rider_tasks, return_exceptions=True), timeout=15.0)
+            # Drain active orders via event notification
+            if stats.orders_delivered < stats.orders_ready:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(all_delivered_event.wait(), timeout=args.drain_seconds)
+
+            stop_event.set()
+            shutdown_timeout = max(25.0, args.http_timeout + 5.0)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*rider_tasks, return_exceptions=True),
+                    timeout=shutdown_timeout,
+                )
+            except TimeoutError:
+                shutdown_timed_out = True
+                for task in rider_tasks:
+                    task.cancel()
+                await asyncio.gather(*rider_tasks, return_exceptions=True)
+    finally:
+        for task in (*order_tasks, *rider_tasks):
+            if not task.done():
+                task.cancel()
+        pending = [t for t in (*order_tasks, *rider_tasks) if not t.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     db_report: dict[str, Any] = {}
     if args.verify_db:
@@ -520,6 +550,7 @@ async def run_simulation(args: argparse.Namespace) -> int:
         and cap_violations == 0
         and stats.orders_delivered == stats.orders_ready
         and stats.orders_ready > 0
+        and not shutdown_timed_out
     )
 
     print("\n=== TOMATO LIVE SIMULATION REPORT ===")
@@ -542,6 +573,8 @@ async def run_simulation(args: argparse.Namespace) -> int:
         print(f"Capacity violations (DB):   {cap_violations}")
     print(f"HTTP 429 during sim:        {stats.http_429}")
     print(f"HTTP 5xx during sim:        {stats.http_5xx}")
+    print(f"Request errors / timeouts:  {stats.request_errors}")
+    print(f"Shutdown timed out:         {shutdown_timed_out}")
     print(f"RESULT:                     {'PASS' if passed else 'FAIL'}")
     return 0 if passed else 1
 
@@ -555,6 +588,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--orders", type=int, default=300)
     parser.add_argument("--duration-seconds", type=float, default=120.0)
     parser.add_argument("--drain-seconds", type=float, default=45.0)
+    parser.add_argument("--poll-interval", type=float, default=0.8)
+    parser.add_argument("--http-timeout", type=float, default=20.0)
     parser.add_argument("--rider-capacity", type=int, default=2)
     parser.add_argument("--lat", type=float, default=18.5204)
     parser.add_argument("--lng", type=float, default=73.8567)

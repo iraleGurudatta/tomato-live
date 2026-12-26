@@ -350,7 +350,7 @@ async def test_groq_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch) 
         _env_file=None,
         llm_provider="groq",
         llm_api_key="fake_key_for_unit_test",
-        llm_model="llama-3.3-70b-versatile",
+        llm_model="openai/gpt-oss-120b",
     )
     resp = await support_agent.answer_support_question(
         None,  # type: ignore[arg-type]
@@ -367,7 +367,7 @@ async def test_groq_tool_loop_and_429_fallback(monkeypatch: pytest.MonkeyPatch) 
     assert any(t.tool == "get_order_snapshot" for t in resp.tool_calls)
     assert captured_requests[0][0] == "https://api.groq.com/openai/v1/chat/completions"
     assert captured_requests[0][1]["Authorization"] == "Bearer fake_key_for_unit_test"
-    assert captured_requests[0][2]["model"] == "llama-3.3-70b-versatile"
+    assert captured_requests[0][2]["model"] == "openai/gpt-oss-120b"
     assert captured_requests[1][2]["messages"][-1]["role"] == "tool"
     assert captured_requests[1][2]["messages"][-1]["tool_call_id"] == "call_1"
 

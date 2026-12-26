@@ -129,7 +129,7 @@ Production hardening built into `docker-compose.prod.yml` and `Caddyfile`:
 | `DISPATCH_MAX_RADIUS_KM` | `20.0` | Maximum expanded `GEOSEARCH` radius |
 | `LLM_PROVIDER` | `groq` | AI Support provider (OpenAI-compatible) |
 | `LLM_API_KEY` | `<your-groq-api-key>` *(empty = fallback)* | Optional Groq API key |
-| `LLM_MODEL` | `llama-3.3-70b-versatile` | Groq open-weights model name |
+| `LLM_MODEL` | `openai/gpt-oss-120b` | Groq open-weights model name |
 | `LLM_TIMEOUT_SECONDS` | `8.0` | LLM request timeout before deterministic fallback |
 | `RATE_LIMIT_ENABLED` | `true` | Enable Redis Lua sliding-window limiter |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding window duration |

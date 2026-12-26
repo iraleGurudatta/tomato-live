@@ -81,7 +81,7 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         description="Optional LLM API key; empty falls back to deterministic grounded synthesis.",
     )
-    llm_model: str = "llama-3.3-70b-versatile"
+    llm_model: str = "openai/gpt-oss-120b"
     llm_timeout_seconds: float = Field(default=8.0, gt=0)
 
     # Bonus Stage 7: Redis atomic sliding-window rate limiting

@@ -13,7 +13,7 @@ from app.services import dispatch as dispatch_service
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(name="health.ping")
+@celery_app.task(name="health.ping", ignore_result=False)
 def health_ping() -> dict[str, str]:
     """Minimal task proving the Celery worker can consume and execute JSON tasks."""
     return {
