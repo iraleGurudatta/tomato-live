@@ -38,7 +38,6 @@ from app.services.surge import get_zone_surge_sync, widened_search_radius_km
 
 logger = logging.getLogger(__name__)
 
-_RETRY_NO_RIDER_COUNTDOWN_SECONDS = 3
 _GEO_CANDIDATE_COUNT = 50
 _BATCH_SCORE_BONUS = 100.0
 _BATCH_DETOUR_PENALTY_PER_KM = 0.25
@@ -246,7 +245,10 @@ def _try_create_offer_for_candidates(
             continue
 
         rider_row = session.execute(
-            select(Rider).where(Rider.actor_id == candidate_uuid).with_for_update(skip_locked=True)
+            select(Rider)
+            .where(Rider.actor_id == candidate_uuid)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if rider_row is None:
             continue
@@ -473,7 +475,7 @@ def dispatch_order_sync(
             }
 
         if should_retry_later:
-            _safe_enqueue_dispatch(order_id_str, countdown=_RETRY_NO_RIDER_COUNTDOWN_SECONDS)
+            # The 5s Beat sweeper is the only retry path; no self-rescheduling.
             return {"status": "no_eligible_rider_retry_scheduled", "order_id": order_id_str}
 
         return {"status": "noop", "order_id": order_id_str}

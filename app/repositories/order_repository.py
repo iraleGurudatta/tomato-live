@@ -33,7 +33,12 @@ async def get_order_by_id_for_update(
     order_id: uuid.UUID,
 ) -> Order | None:
     """Fetch and row-lock an order (`SELECT ... FOR UPDATE`)."""
-    stmt = select(Order).where(Order.id == order_id).with_for_update()
+    stmt = (
+        select(Order)
+        .where(Order.id == order_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -57,7 +62,12 @@ async def get_rider_for_update(
     rider_id: uuid.UUID,
 ) -> Rider | None:
     """Fetch and row-lock a rider profile (`SELECT ... FOR UPDATE`)."""
-    stmt = select(Rider).where(Rider.actor_id == rider_id).with_for_update()
+    stmt = (
+        select(Rider)
+        .where(Rider.actor_id == rider_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 

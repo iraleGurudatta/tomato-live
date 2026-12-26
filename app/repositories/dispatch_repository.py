@@ -44,7 +44,12 @@ async def get_offer_for_update(
     offer_id: uuid.UUID,
 ) -> DispatchOffer | None:
     """Fetch and row-lock a dispatch offer (`SELECT ... FOR UPDATE`)."""
-    stmt = select(DispatchOffer).where(DispatchOffer.id == offer_id).with_for_update()
+    stmt = (
+        select(DispatchOffer)
+        .where(DispatchOffer.id == offer_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
